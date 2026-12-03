@@ -3,20 +3,17 @@ import {
   Play,
   Pause,
   RotateCcw,
-  Users,
   CreditCard,
   Hash,
   AlertTriangle,
-  Trophy,
   ArrowRight,
   Radio,
-  Clock,
   Sparkles,
-  ShieldAlert,
   DollarSign,
 } from 'lucide-react';
 import { GameSession, AuditLogEntry } from '../../types/bingo';
-import { WINNING_RULE_LABELS, COLUMN_COLORS } from '../../utils/bingoRules';
+import { WINNING_RULE_LABELS } from '../../utils/bingoRules';
+import { Badge, Button, Card } from '../ui';
 
 interface OverviewTabProps {
   game: GameSession | null;
@@ -54,154 +51,193 @@ export function OverviewTab({
   onCloseRegistration,
   onCallNumber,
   onToggleAutoCall,
-  onToggleRegistration,
   onResetGame,
-  countdownSeconds,
-  claimWindowSeconds,
 }: OverviewTabProps) {
   if (!game) {
-    return <div className="p-8 text-slate-500">Loading overview...</div>;
+    return (
+      <Card padding="lg" className="text-center text-xs text-[#737370]">
+        Loading overview...
+      </Card>
+    );
   }
 
   const calledCount = game.calledNumbers.length;
   const progressPercent = Math.round((calledCount / 75) * 100);
+  const statusVariant =
+    game.status === 'in_progress' || game.status === 'running'
+      ? 'success'
+      : game.status === 'paused' || game.status === 'stopped'
+      ? 'warning'
+      : 'neutral';
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* 4 Top KPI Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Game Status</span>
-            <div className="flex items-center gap-2 mt-1 flex-wrap">
-              <span className="text-base font-black text-slate-900 uppercase">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        <Card padding="sm" className="flex items-start justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <span className="text-[11px] font-display font-semibold text-[#737370] block">
+              Game Status
+            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Badge variant={statusVariant} className="capitalize">
                 {game.status.replace(/_/g, ' ')}
-              </span>
-              <span className="font-mono text-xs font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+              </Badge>
+              <span className="font-mono text-xs font-bold text-[#8a6e0b] bg-[#faf6e8] px-2 py-0.5 rounded border border-[#e5d8a7]">
                 {game.gameCode}
               </span>
             </div>
-            <div className="flex items-center gap-2 mt-1.5 text-xs text-slate-600 font-medium flex-wrap">
-              <span>Entry: <strong className="font-mono text-slate-900">${(game.entryPrice ?? 0).toFixed(2)}</strong></span>
-              <span>·</span>
-              <span>Pool: <strong className="font-mono text-emerald-600">${(game.totalPrizePool ?? 0).toFixed(2)}</strong></span>
+            <div className="flex items-center gap-2 text-xs text-[#525250] flex-wrap font-mono tabular-nums">
+              <span>Entry ${(game.entryPrice ?? 0).toFixed(2)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#15803d] font-semibold">
+                Pool ${(game.totalPrizePool ?? 0).toFixed(2)}
+              </span>
             </div>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
-            <Radio className="w-5 h-5" />
+          <div className="w-9 h-9 rounded-lg bg-[#faf6e8] border border-[#e5d8a7] text-[#8a6e0b] flex items-center justify-center shrink-0">
+            <Radio className="w-4 h-4" />
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Registered Cards</span>
-            <span className="text-xl font-black text-slate-900 mt-0.5 block font-mono">
-              {registeredCardsCount} <span className="text-xs text-slate-400 font-normal">/ {totalCardsCount}</span>
+        <Card padding="sm" className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <span className="text-[11px] font-display font-semibold text-[#737370] block">
+              Registered Cards
+            </span>
+            <div className="text-xl font-bold text-[#171717] mt-1 font-mono tabular-nums">
+              {registeredCardsCount}{' '}
+              <span className="text-xs text-[#737370] font-normal">/ {totalCardsCount}</span>
+            </div>
+            <span className="text-[11px] text-[#737370] mt-0.5 block">
+              {game.registrationOpen ? 'Registration open' : 'Registration closed'}
             </span>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-            <CreditCard className="w-5 h-5" />
+          <div className="w-9 h-9 rounded-lg bg-[#f0fdf4] border border-[#bbf7d0] text-[#15803d] flex items-center justify-center shrink-0">
+            <CreditCard className="w-4 h-4" />
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Balls Called</span>
-            <span className="text-xl font-black text-slate-900 mt-0.5 block font-mono">
-              {calledCount} <span className="text-xs text-slate-400 font-normal">/ 75 ({progressPercent}%)</span>
+        <Card padding="sm" className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <span className="text-[11px] font-display font-semibold text-[#737370] block">
+              Balls Called
+            </span>
+            <div className="text-xl font-bold text-[#171717] mt-1 font-mono tabular-nums">
+              {calledCount}{' '}
+              <span className="text-xs text-[#737370] font-normal">/ 75 ({progressPercent}%)</span>
+            </div>
+            <span className="text-[11px] text-[#737370] mt-0.5 block">
+              {game.autoCallActive ? 'Auto caller active' : 'Manual draw mode'}
             </span>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
-            <Hash className="w-5 h-5" />
+          <div className="w-9 h-9 rounded-lg bg-[#fdf2f6] border border-[#f4c4d6] text-[#ba2961] flex items-center justify-center shrink-0">
+            <Hash className="w-4 h-4" />
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex items-center justify-between">
-          <div>
-            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Cash Registered</span>
-            <span className="text-xl font-black text-emerald-600 mt-0.5 block font-mono">
+        <Card padding="sm" className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <span className="text-[11px] font-display font-semibold text-[#737370] block">
+              Cash Registered
+            </span>
+            <div className="text-xl font-bold text-[#15803d] mt-1 font-mono tabular-nums">
               ${(registeredCardsCount * (game.entryPrice ?? 0)).toFixed(2)}
-            </span>
-            <span className="text-[10px] text-slate-400 mt-0.5 block">
-              {registeredCardsCount} cards × ${(game.entryPrice ?? 0).toFixed(2)}
-            </span>
+            </div>
+            <div className="flex items-center gap-2 mt-0.5 text-[11px] text-[#737370] font-mono tabular-nums">
+              <span>
+                {registeredCardsCount} × ${(game.entryPrice ?? 0).toFixed(2)}
+              </span>
+              {pendingClaimsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('claims')}
+                  className="text-[#b45309] font-display font-semibold hover:underline cursor-pointer"
+                >
+                  · {pendingClaimsCount} claim(s)
+                </button>
+              )}
+            </div>
           </div>
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-            <DollarSign className="w-5 h-5" />
+          <div className="w-9 h-9 rounded-lg bg-[#f0fdf4] border border-[#bbf7d0] text-[#15803d] flex items-center justify-center shrink-0">
+            <DollarSign className="w-4 h-4" />
           </div>
-        </div>
+        </Card>
       </div>
 
       {/* Main Control Strip */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+      <Card padding="md" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="font-bold text-sm text-slate-900 font-mono">{game.gameCode}</h3>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <h3 className="font-display font-bold text-sm text-[#171717] flex items-center gap-2">
+              <span className="font-mono">{game.gameCode}</span>
+              <span className="text-[#737370] font-normal text-xs">· Round Control</span>
+            </h3>
+            <p className="text-xs text-[#525250] mt-0.5">
               Rule:{' '}
-              <span className="font-semibold text-slate-800">
-                {game.activeWinningRule === 'not_set' ? 'Not Set' : WINNING_RULE_LABELS[game.activeWinningRule]}
+              <span className="font-semibold text-[#171717]">
+                {game.activeWinningRule === 'not_set'
+                  ? 'Not Set'
+                  : WINNING_RULE_LABELS[game.activeWinningRule]}
               </span>{' '}
-              · Code: <span className="font-mono font-bold text-blue-600">{game.gameCode}</span> · Individual: $
-              {(game.individualPrize ?? 0).toFixed(2)} · Pool: ${(game.totalPrizePool ?? 0).toFixed(2)}
+              · Individual:{' '}
+              <span className="font-mono tabular-nums">
+                ${(game.individualPrize ?? 0).toFixed(2)}
+              </span>{' '}
+              · Pool:{' '}
+              <span className="font-mono tabular-nums font-semibold text-[#15803d]">
+                ${(game.totalPrizePool ?? 0).toFixed(2)}
+              </span>
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             {/* Stage 1: Unconfigured Game */}
             {game.status === 'next_game' && (
-              <button
-                type="button"
+              <Button
+                variant="primary"
+                size="sm"
                 onClick={() => onNavigate('setup')}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                leftIcon={<Sparkles className="w-3.5 h-3.5" />}
               >
-                <Sparkles className="w-4 h-4" />
-                <span>Configure Game (Stage 1)</span>
-              </button>
+                Configure Game (Stage 1)
+              </Button>
             )}
 
             {/* Stage 2: Setup Complete -> Open Registration */}
             {game.status === 'setup' && onOpenRegistration && (
-              <button
-                type="button"
+              <Button
+                variant="success"
+                size="sm"
                 onClick={onOpenRegistration}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                leftIcon={<CreditCard className="w-3.5 h-3.5" />}
               >
-                <CreditCard className="w-4 h-4" />
-                <span>Open Registration (Stage 2)</span>
-              </button>
+                Open Registration (Stage 2)
+              </Button>
             )}
 
             {/* Stage 3: Registration Open -> Close Registration */}
             {game.status === 'registration_open' && onCloseRegistration && (
-              <button
-                type="button"
-                onClick={onCloseRegistration}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
-              >
-                <span>Close Registration (Stage 4)</span>
-              </button>
+              <Button variant="warning" size="sm" onClick={onCloseRegistration}>
+                Close Registration (Stage 4)
+              </Button>
             )}
 
             {/* Stage 4: Registration Closed -> Start Game */}
             {game.status === 'registration_closed' && (
               <>
-                <button
-                  type="button"
+                <Button
+                  variant="success"
+                  size="sm"
                   onClick={onStartGame}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                  leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
                 >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>Start Game (Stage 5)</span>
-                </button>
+                  Start Game (Stage 5)
+                </Button>
                 {onOpenRegistration && (
-                  <button
-                    type="button"
-                    onClick={onOpenRegistration}
-                    className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
-                  >
+                  <Button variant="outline" size="sm" onClick={onOpenRegistration}>
                     Re-open Registration
-                  </button>
+                  </Button>
                 )}
               </>
             )}
@@ -209,71 +245,67 @@ export function OverviewTab({
             {/* Active Running Gameplay */}
             {(game.status === 'running' || game.status === 'in_progress') && (
               <>
-                <button
-                  type="button"
+                <Button
+                  variant="warning"
+                  size="sm"
                   onClick={onPauseGame}
-                  className="px-3.5 py-2 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                  leftIcon={<Pause className="w-3.5 h-3.5" />}
                 >
-                  <Pause className="w-4 h-4" />
-                  <span>Pause</span>
-                </button>
+                  Pause
+                </Button>
 
                 {onStopGameRound && (
-                  <button
-                    type="button"
+                  <Button
+                    variant="danger"
+                    size="sm"
                     onClick={onStopGameRound}
-                    className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                    leftIcon={<AlertTriangle className="w-3.5 h-3.5" />}
                   >
-                    <AlertTriangle className="w-4 h-4" />
-                    <span>Stop Bingo</span>
-                  </button>
+                    Stop Bingo
+                  </Button>
                 )}
 
-                <button
-                  type="button"
+                <Button
+                  variant="primary"
+                  size="sm"
                   onClick={onCallNumber}
-                  className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                  leftIcon={<Hash className="w-3.5 h-3.5" />}
                 >
-                  <Hash className="w-4 h-4" />
-                  <span>Call Ball</span>
-                </button>
+                  Call Ball
+                </Button>
 
-                <button
-                  type="button"
+                <Button
+                  variant={game.autoCallActive ? 'danger' : 'neutral'}
+                  size="sm"
                   onClick={() => onToggleAutoCall(!game.autoCallActive)}
-                  className={`px-3.5 py-2 font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer ${
-                    game.autoCallActive
-                      ? 'bg-rose-600 text-white hover:bg-rose-700'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
+                  leftIcon={<Radio className="w-3.5 h-3.5" />}
                 >
-                  <Radio className="w-4 h-4" />
-                  <span>{game.autoCallActive ? 'Stop Auto' : 'Auto Caller'}</span>
-                </button>
+                  {game.autoCallActive ? 'Stop Auto' : 'Auto Caller'}
+                </Button>
               </>
             )}
 
             {/* Paused or Stopped State */}
             {(game.status === 'paused' || game.status === 'stopped') && (
               <>
-                <button
-                  type="button"
+                <Button
+                  variant="success"
+                  size="sm"
                   onClick={onResumeGame}
-                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer"
+                  leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
                 >
-                  <Play className="w-4 h-4 fill-current" />
-                  <span>Resume Game</span>
-                </button>
+                  Resume Game
+                </Button>
 
-                <button
-                  type="button"
+                <Button
+                  variant="outline"
+                  size="sm"
                   onClick={onResetGame}
-                  className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition flex items-center gap-1 cursor-pointer"
+                  leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
                   title="Reset Round"
                 >
-                  <RotateCcw className="w-3.5 h-3.5 mr-1" />
-                  <span>Reset Round</span>
-                </button>
+                  Reset Round
+                </Button>
               </>
             )}
           </div>
@@ -281,46 +313,60 @@ export function OverviewTab({
 
         {/* Progress Bar */}
         <div>
-          <div className="flex justify-between text-xs text-slate-500 mb-1">
+          <div className="flex justify-between text-xs text-[#737370] mb-1.5">
             <span>Tournament Ball Progress</span>
-            <span className="font-mono font-bold text-slate-700">{calledCount} / 75 balls</span>
+            <span className="font-mono tabular-nums font-bold text-[#171717]">
+              {calledCount} / 75 balls
+            </span>
           </div>
-          <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+          <div className="w-full h-2 bg-[#ededed] rounded-full overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 rounded-full transition-all duration-300"
+              className="h-full bg-[#8a6e0b] rounded-full transition-all duration-300"
               style={{ width: `${progressPercent}%` }}
             />
           </div>
         </div>
-      </div>
+      </Card>
 
       {/* Recent Audit Logs Strip */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-3">
-        <div className="flex items-center justify-between">
-          <h4 className="font-bold text-xs uppercase tracking-wider text-slate-500">Recent System Events</h4>
-          <button
-            type="button"
+      <Card padding="md" className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="font-display font-bold text-xs text-[#171717]">Recent System Events</h4>
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={() => onNavigate('audit-logs')}
-            className="text-xs text-blue-600 hover:text-blue-800 font-semibold flex items-center gap-1 cursor-pointer"
+            rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
           >
-            <span>View All Logs</span>
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+            View All Logs
+          </Button>
         </div>
-        <div className="space-y-1.5 text-xs text-slate-700">
-          {auditLogs.slice(0, 4).map((log) => (
-            <div key={log.id} className="p-2.5 bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <span className="font-bold text-slate-900 block truncate">{log.action}</span>
-                <span className="text-[11px] text-slate-500 block truncate">{log.details}</span>
+
+        {auditLogs.length === 0 ? (
+          <div className="py-6 text-center text-xs text-[#737370] bg-[#fafafa] rounded-xl border border-dashed border-[#d1d1ce]">
+            No system events logged yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#e5e5e3] border border-[#e5e5e3] rounded-xl overflow-hidden bg-[#fafafa]">
+            {auditLogs.slice(0, 5).map((log) => (
+              <div key={log.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="font-display font-semibold text-xs text-[#171717] block truncate">
+                    {log.action}
+                  </span>
+                  <span className="text-[11px] text-[#525250] block truncate">{log.details}</span>
+                </div>
+                <span className="text-[11px] text-[#737370] font-mono tabular-nums shrink-0">
+                  {new Date(log.timestamp).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
               </div>
-              <span className="text-[10px] text-slate-400 font-mono shrink-0">
-                {new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
+            ))}
+          </div>
+        )}
+      </Card>
     </div>
   );
 }

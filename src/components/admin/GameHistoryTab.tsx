@@ -1,18 +1,43 @@
-import React, { useState, useMemo } from 'react';
-import { History, Eye, Download, Search, Calendar, Trophy, Hash, Filter, RotateCcw, CreditCard, Users } from 'lucide-react';
+import React, { useState, useMemo, useEffect } from 'react';
+import {
+  History,
+  Eye,
+  Download,
+  Search,
+  Calendar,
+  Trophy,
+  RotateCcw,
+  ChevronLeft,
+  ChevronRight,
+} from 'lucide-react';
 import { HistoricalGame } from '../../types/bingo';
 import { WINNING_RULE_LABELS } from '../../utils/bingoRules';
+import {
+  Badge,
+  Button,
+  Card,
+  Input,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '../ui';
 
 interface GameHistoryTabProps {
   history: HistoricalGame[];
   onViewRecap: (game: HistoricalGame) => void;
 }
 
+const PAGE_SIZE = 20;
+
 export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
   const [searchTerm, setSearchTerm] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [datePreset, setDatePreset] = useState<'all' | 'today' | '7days' | '30days'>('all');
+  const [page, setPage] = useState(1);
 
   const applyPreset = (preset: 'all' | 'today' | '7days' | '30days') => {
     setDatePreset(preset);
@@ -46,7 +71,6 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
   const filteredHistory = useMemo(() => {
     return [...history]
       .filter((g) => {
-        // Search filter
         const ruleLabel = WINNING_RULE_LABELS[g.winningRule] || g.winningRule;
         const searchLower = searchTerm.toLowerCase().trim();
         const matchesSearch =
@@ -57,7 +81,6 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
 
         if (!matchesSearch) return false;
 
-        // Date range filter
         if (fromDate) {
           const fromTimestamp = new Date(fromDate + 'T00:00:00').getTime();
           if (g.completedAt < fromTimestamp) return false;
@@ -73,6 +96,13 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
       .sort((a, b) => b.completedAt - a.completedAt);
   }, [history, searchTerm, fromDate, toDate]);
 
+  useEffect(() => {
+    setPage(1);
+  }, [searchTerm, fromDate, toDate]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredHistory.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedHistory = filteredHistory.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
   const hasActiveFilters = Boolean(searchTerm || fromDate || toDate);
 
   const exportCSV = () => {
@@ -111,42 +141,43 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-        <div>
-          <h2 className="text-lg font-bold text-slate-800">Game History & Reports</h2>
-          <p className="text-xs text-slate-500">
-            Archived game rounds, winning rules, entry fees, registered cards, and auditable ball histories
-          </p>
+      <Card padding="md">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base sm:text-lg font-bold text-[#171717]">
+              Game History &amp; Reports
+            </h2>
+            <p className="text-xs text-[#737370] mt-0.5">
+              Archived game rounds, winning rules, entry fees, registered cards, and auditable ball histories
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={exportCSV}
+            disabled={filteredHistory.length === 0}
+            leftIcon={<Download className="w-4 h-4" />}
+          >
+            Export CSV Report
+          </Button>
         </div>
-        <button
-          onClick={exportCSV}
-          disabled={filteredHistory.length === 0}
-          className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white rounded-xl text-xs font-semibold flex items-center gap-2 cursor-pointer transition shadow-xs shrink-0"
-        >
-          <Download className="w-4 h-4" />
-          <span>Export CSV Report</span>
-        </button>
-      </div>
+      </Card>
 
       {/* Filter and Date Search Controls */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs space-y-3.5">
+      <Card padding="md" className="space-y-3.5">
         <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3">
-          {/* Keyword Search */}
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Search by game code, winning rule, or winner name..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-9 pr-4 py-2 border border-slate-200 rounded-xl text-xs focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-            />
-          </div>
+          <Input
+            type="text"
+            placeholder="Search by game code, winning rule, or winner name..."
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            leftAddon={<Search className="w-4 h-4" />}
+            containerClassName="flex-1"
+          />
 
-          {/* Quick Date Presets */}
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 shrink-0">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#ededed] border border-[#e5e5e3] overflow-x-auto shrink-0">
             {[
               { id: 'all', label: 'All Time' },
               { id: 'today', label: 'Today' },
@@ -157,10 +188,10 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
                 key={p.id}
                 type="button"
                 onClick={() => applyPreset(p.id as any)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer shrink-0 border ${
+                className={`min-h-[34px] px-3 py-1 rounded-lg font-display text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
                   datePreset === p.id && (!fromDate || p.id !== 'all')
-                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
-                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    ? 'bg-[#8a6e0b] text-white shadow-[var(--shadow-xs)]'
+                    : 'text-[#525250] hover:text-[#171717]'
                 }`}
               >
                 {p.label}
@@ -169,196 +200,241 @@ export function GameHistoryTab({ history, onViewRecap }: GameHistoryTabProps) {
           </div>
         </div>
 
-        {/* Date Filter (From - To) Mechanism */}
-        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 text-xs">
-          <div className="flex items-center gap-2">
-            <Calendar className="w-4 h-4 text-slate-400 shrink-0" />
-            <span className="font-semibold text-slate-700 text-xs">Date Filter:</span>
+        {/* Date Filter (From - To) */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-2.5 border-t border-[#e5e5e3] text-xs">
+          <div className="flex items-center gap-1.5 text-[#525250] font-display font-semibold">
+            <Calendar className="w-4 h-4 text-[#737370]" />
+            <span>Date Filter:</span>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
-              <span className="text-[11px] text-slate-500 font-medium">From:</span>
-              <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => {
-                  setFromDate(e.target.value);
-                  setDatePreset('all');
-                }}
-                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-hidden cursor-pointer"
-              />
-            </div>
+          <Input
+            type="date"
+            value={fromDate}
+            onChange={(e) => {
+              setFromDate(e.target.value);
+              setDatePreset('all');
+            }}
+            leftAddon={<span className="text-[11px] font-medium">From</span>}
+            containerClassName="w-40"
+          />
 
-            <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
-              <span className="text-[11px] text-slate-500 font-medium">To:</span>
-              <input
-                type="date"
-                value={toDate}
-                onChange={(e) => {
-                  setToDate(e.target.value);
-                  setDatePreset('all');
-                }}
-                className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-hidden cursor-pointer"
-              />
-            </div>
+          <Input
+            type="date"
+            value={toDate}
+            onChange={(e) => {
+              setToDate(e.target.value);
+              setDatePreset('all');
+            }}
+            leftAddon={<span className="text-[11px] font-medium">To</span>}
+            containerClassName="w-36"
+          />
 
-            {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={clearAllFilters}
-                className="flex items-center gap-1 px-2.5 py-1 text-slate-600 hover:text-rose-600 hover:bg-rose-50 rounded-xl border border-slate-200 transition text-[11px] font-bold cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Clear Filters</span>
-              </button>
-            )}
-          </div>
+          {hasActiveFilters && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={clearAllFilters}
+              leftIcon={<RotateCcw className="w-3 h-3" />}
+            >
+              Clear Filters
+            </Button>
+          )}
 
-          <div className="ml-auto text-slate-500 text-[11px] font-medium">
-            Showing <strong className="text-slate-800">{filteredHistory.length}</strong> of{' '}
+          <div className="ml-auto text-[#737370] text-xs font-mono tabular-nums">
+            Showing <strong className="text-[#171717]">{filteredHistory.length}</strong> of{' '}
             {history.length} games
           </div>
         </div>
 
-        {/* Games Table */}
+        {/* Games Table & Empty State */}
         {filteredHistory.length === 0 ? (
-          <div className="text-center py-12 bg-slate-50/50 rounded-xl border border-dashed border-slate-200">
-            <History className="w-10 h-10 text-slate-300 mx-auto mb-2" />
-            <p className="text-sm font-semibold text-slate-700">No game records match your criteria</p>
-            <p className="text-xs text-slate-400 mt-1">
+          <div className="text-center py-12 bg-[#fafafa] rounded-xl border border-dashed border-[#d1d1ce] space-y-2">
+            <History className="w-9 h-9 text-[#a3a3a0] mx-auto" />
+            <p className="font-display text-sm font-semibold text-[#171717]">
+              No game records match your criteria
+            </p>
+            <p className="text-xs text-[#737370]">
               Try adjusting your search terms or expanding the date filter.
             </p>
             {hasActiveFilters && (
-              <button
-                type="button"
-                onClick={clearAllFilters}
-                className="mt-3 px-3 py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-xl font-bold text-xs transition cursor-pointer"
-              >
+              <Button variant="outline" size="xs" onClick={clearAllFilters}>
                 Reset All Filters
-              </button>
+              </Button>
             )}
           </div>
         ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-200">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-700 font-bold uppercase tracking-wider border-b border-slate-200 text-[11px]">
-                <tr>
-                  <th className="py-3 px-3.5">Game Code</th>
-                  <th className="py-3 px-3.5">Winning Rule</th>
-                  <th className="py-3 px-3.5">Date Completed</th>
-                  <th className="py-3 px-3.5">Cards & Players</th>
-                  <th className="py-3 px-3.5">Entry Price</th>
-                  <th className="py-3 px-3.5">Balls Drawn</th>
-                  <th className="py-3 px-3.5">Winner(s)</th>
-                  <th className="py-3 px-3.5">Prize Pool</th>
-                  <th className="py-3 px-3.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredHistory.map((g) => {
-                  const ruleLabel = WINNING_RULE_LABELS[g.winningRule] || g.winningRule.replace(/_/g, ' ');
-                  const entryPrice = g.entryPrice ?? 1.0;
-                  const cardsCount = g.totalCardsCount ?? 0;
-                  const playersCount = g.registeredPlayersCount ?? 0;
+          <div className="rounded-xl border border-[#e5e5e3] overflow-hidden">
+            <div className="hidden md:block">
+              <Table className="border-0 rounded-none shadow-none">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Game Code</TableHead>
+                    <TableHead>Winning Rule</TableHead>
+                    <TableHead>Date Completed</TableHead>
+                    <TableHead>Cards &amp; Players</TableHead>
+                    <TableHead>Entry Price</TableHead>
+                    <TableHead>Balls Drawn</TableHead>
+                    <TableHead>Winner(s)</TableHead>
+                    <TableHead>Prize Pool</TableHead>
+                    <TableHead align="right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {pagedHistory.map((g) => {
+                    const ruleLabel =
+                      WINNING_RULE_LABELS[g.winningRule] || g.winningRule.replace(/_/g, ' ');
+                    const entryPrice = g.entryPrice ?? 1.0;
+                    const cardsCount = g.totalCardsCount ?? 0;
+                    const playersCount = g.registeredPlayersCount ?? 0;
 
-                  return (
-                    <tr key={g.id} className="hover:bg-slate-50/70 transition">
-                      {/* Game Code */}
-                      <td className="py-3.5 px-3.5">
-                        <span className="font-mono font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-md border border-indigo-200 tracking-tight">
-                          {g.gameCode}
-                        </span>
-                      </td>
-
-                      {/* Rule Only (Replaced Title & Rule column) */}
-                      <td className="py-3.5 px-3.5">
-                        <span className="font-bold text-slate-800 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200 inline-block">
-                          {ruleLabel}
-                        </span>
-                      </td>
-
-                      {/* Date Completed */}
-                      <td className="py-3.5 px-3.5 text-slate-600 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5 font-medium">
-                          <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                          <span>{new Date(g.completedAt).toLocaleDateString()}</span>
-                        </div>
-                        <span className="text-[10px] text-slate-400">
-                          {new Date(g.completedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                      </td>
-
-                      {/* Number of Registered Cards and Players */}
-                      <td className="py-3.5 px-3.5 text-slate-700 whitespace-nowrap">
-                        <div className="font-bold text-slate-900 flex items-center gap-1">
-                          <Hash className="w-3.5 h-3.5 text-indigo-500" />
-                          <span>{cardsCount} {cardsCount === 1 ? 'card' : 'cards'}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-1 font-medium mt-0.5">
-                          <Users className="w-3 h-3 text-slate-400" />
-                          <span>{playersCount} {playersCount === 1 ? 'player' : 'players'}</span>
-                        </div>
-                      </td>
-
-                      {/* Entry Price */}
-                      <td className="py-3.5 px-3.5 whitespace-nowrap">
-                        <span className="font-mono font-bold text-slate-800 bg-emerald-50 text-emerald-800 px-2 py-0.5 rounded border border-emerald-200 inline-flex items-center gap-1">
-                          <CreditCard className="w-3 h-3 text-emerald-600" />
-                          <span>${entryPrice.toFixed(2)}</span>
-                        </span>
-                      </td>
-
-                      {/* Balls Drawn */}
-                      <td className="py-3.5 px-3.5 text-slate-600 whitespace-nowrap">
-                        <span className="font-mono font-bold text-slate-800">
-                          {g.ballsCalledCount}
-                        </span>{' '}
-                        <span className="text-[10px] text-slate-400">/ 75</span>
-                      </td>
-
-                      {/* Winners */}
-                      <td className="py-3.5 px-3.5">
-                        {g.winners.length === 0 ? (
-                          <span className="text-slate-400 italic">No winners</span>
-                        ) : (
-                          <div className="space-y-1">
-                            {g.winners.map((w) => (
-                              <div key={w.id} className="flex items-center gap-1.5 text-emerald-700 font-bold">
-                                <Trophy className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                                <span className="truncate max-w-[120px]">{w.displayName}</span>
-                              </div>
-                            ))}
+                    return (
+                      <TableRow key={g.id}>
+                        <TableCell>
+                          <span className="font-mono font-bold text-[#8a6e0b] bg-[#faf6e8] px-2 py-0.5 rounded border border-[#e5d8a7]">
+                            {g.gameCode}
+                          </span>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="neutral">{ruleLabel}</Badge>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <div className="font-mono tabular-nums text-[#171717]">
+                            {new Date(g.completedAt).toLocaleDateString()}
                           </div>
-                        )}
-                      </td>
-
-                      {/* Prize Pool */}
-                      <td className="py-3.5 px-3.5 whitespace-nowrap">
-                        <span className="font-mono font-black text-emerald-700 text-xs">
+                          <span className="text-[11px] font-mono tabular-nums text-[#737370]">
+                            {new Date(g.completedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap font-mono tabular-nums">
+                          <div className="font-bold text-[#171717]">
+                            {cardsCount} {cardsCount === 1 ? 'card' : 'cards'}
+                          </div>
+                          <div className="text-[11px] text-[#737370]">
+                            {playersCount} {playersCount === 1 ? 'player' : 'players'}
+                          </div>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap">
+                          <Badge variant="success">${entryPrice.toFixed(2)}</Badge>
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap font-mono tabular-nums">
+                          <span className="font-bold text-[#171717]">{g.ballsCalledCount}</span>{' '}
+                          <span className="text-[11px] text-[#737370]">/ 75</span>
+                        </TableCell>
+                        <TableCell>
+                          {g.winners.length === 0 ? (
+                            <span className="text-[#737370] italic">No winners</span>
+                          ) : (
+                            <div className="space-y-0.5">
+                              {g.winners.map((w) => (
+                                <div
+                                  key={w.id}
+                                  className="flex items-center gap-1.5 text-[#15803d] font-semibold"
+                                >
+                                  <Trophy className="w-3.5 h-3.5 text-[#8a6e0b] shrink-0" />
+                                  <span className="truncate max-w-[130px]">{w.displayName}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap font-mono tabular-nums font-bold text-[#15803d]">
                           ${g.prizePool.toFixed(2)}
-                        </span>
-                      </td>
+                        </TableCell>
+                        <TableCell align="right" className="whitespace-nowrap">
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            onClick={() => onViewRecap(g)}
+                            leftIcon={<Eye className="w-3.5 h-3.5" />}
+                          >
+                            Recap
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
 
-                      {/* Actions */}
-                      <td className="py-3.5 px-3.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => onViewRecap(g)}
-                          className="px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition shadow-2xs active:scale-95"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          <span>Recap</span>
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            {/* Mobile Card Layout */}
+            <div className="md:hidden divide-y divide-[#e5e5e3] bg-white">
+              {pagedHistory.map((g) => {
+                const ruleLabel =
+                  WINNING_RULE_LABELS[g.winningRule] || g.winningRule.replace(/_/g, ' ');
+                const entryPrice = g.entryPrice ?? 1.0;
+
+                return (
+                  <div key={g.id} className="p-4 space-y-2 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="font-mono font-bold text-[#8a6e0b]">{g.gameCode}</span>
+                        <div className="text-[11px] font-mono tabular-nums text-[#737370] mt-0.5">
+                          {new Date(g.completedAt).toLocaleString()}
+                        </div>
+                      </div>
+                      <Badge variant="neutral">{ruleLabel}</Badge>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#525250]">
+                      <span>
+                        {g.totalCardsCount ?? 0} cards · {g.ballsCalledCount}/75 balls · Entry $
+                        {entryPrice.toFixed(2)}
+                      </span>
+                      <strong className="text-[#15803d]">Pool ${g.prizePool.toFixed(2)}</strong>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-[#525250] truncate">
+                        {g.winners.length === 0
+                          ? 'No winners'
+                          : `Winner(s): ${g.winners.map((w) => w.displayName).join(', ')}`}
+                      </span>
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        onClick={() => onViewRecap(g)}
+                        leftIcon={<Eye className="w-3.5 h-3.5" />}
+                      >
+                        Recap
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {totalPages > 1 && (
+              <div className="px-4 py-3 border-t border-[#e5e5e3] bg-[#fafafa] flex items-center justify-between gap-2 text-xs">
+                <span className="text-[#737370] font-mono tabular-nums">
+                  Page {safePage} of {totalPages} · {filteredHistory.length} total
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    leftIcon={<ChevronLeft className="w-3.5 h-3.5" />}
+                  >
+                    Prev
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    rightIcon={<ChevronRight className="w-3.5 h-3.5" />}
+                  >
+                    Next
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         )}
-      </div>
+      </Card>
     </div>
   );
 }

@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Settings,
   Save,
   RotateCcw,
   Lock,
@@ -9,10 +8,9 @@ import {
   DoorOpen,
   DoorClosed,
   AlertTriangle,
-  ShieldAlert,
 } from 'lucide-react';
 import { GameSession, WinningPattern } from '../../types/bingo';
-import { WINNING_RULE_LABELS } from '../../utils/bingoRules';
+import { Badge, Button, Card, Input } from '../ui';
 
 interface GameSetupTabProps {
   game: GameSession | null;
@@ -43,7 +41,10 @@ export function GameSetupTab({
   const [interval, setInterval] = useState(game?.autoCallIntervalSeconds?.toString() || '7');
   const [saving, setSaving] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
-  const [message, setMessage] = useState<{ text: string; type: 'success' | 'error' | 'warning' } | null>(null);
+  const [message, setMessage] = useState<{
+    text: string;
+    type: 'success' | 'error' | 'warning';
+  } | null>(null);
 
   useEffect(() => {
     if (game) {
@@ -54,33 +55,33 @@ export function GameSetupTab({
       }
       if (game.entryPrice !== undefined) setEntryPrice(game.entryPrice.toString());
       if (game.totalPrizePool !== undefined) setPrizePool(game.totalPrizePool.toString());
-      if (game.autoCallIntervalSeconds !== undefined) setInterval(game.autoCallIntervalSeconds.toString());
+      if (game.autoCallIntervalSeconds !== undefined) {
+        setInterval(game.autoCallIntervalSeconds.toString());
+      }
     }
   }, [game]);
 
-  // Lock configuration once registration opens, during gameplay, or until explicitly reset
   const isLocked = Boolean(
     game?.isRuleLocked || (game && game.status !== 'next_game' && game.status !== 'setup')
   );
 
   const isFormConfigured = Boolean(
     activeRule !== 'not_set' &&
-    gameCode.trim() &&
-    prizePool.trim() !== '' &&
-    !isNaN(parseFloat(prizePool)) &&
-    parseFloat(prizePool) >= 0
+      gameCode.trim() &&
+      prizePool.trim() !== '' &&
+      !isNaN(parseFloat(prizePool)) &&
+      parseFloat(prizePool) >= 0
   );
 
   const isConfigured = Boolean(
-    isFormConfigured || (
-      game &&
-      game.activeWinningRule !== 'not_set' &&
-      game.title &&
-      game.gameCode &&
-      game.totalPrizePool !== undefined &&
-      !isNaN(game.totalPrizePool) &&
-      game.totalPrizePool >= 0
-    )
+    isFormConfigured ||
+      (game &&
+        game.activeWinningRule !== 'not_set' &&
+        game.title &&
+        game.gameCode &&
+        game.totalPrizePool !== undefined &&
+        !isNaN(game.totalPrizePool) &&
+        game.totalPrizePool >= 0)
   );
 
   const isPlayActive =
@@ -90,13 +91,8 @@ export function GameSetupTab({
     game?.status === 'in_progress' ||
     game?.status === 'claim_review';
 
-  const canOpenRegistration = Boolean(
-    isConfigured && !game?.registrationOpen && !isPlayActive
-  );
-
-  const canCloseRegistration = Boolean(
-    game?.registrationOpen
-  );
+  const canOpenRegistration = Boolean(isConfigured && !game?.registrationOpen && !isPlayActive);
+  const canCloseRegistration = Boolean(game?.registrationOpen);
 
   const handleOpenRegistrationClick = async () => {
     setMessage(null);
@@ -111,7 +107,6 @@ export function GameSetupTab({
     if (!onOpenRegistration) return;
     setActionLoading(true);
     try {
-      // Auto-save form if not already locked
       if (!isLocked) {
         await onSaveSetup({
           title: title.trim(),
@@ -229,47 +224,60 @@ export function GameSetupTab({
   };
 
   const rules: { id: WinningPattern; label: string; desc: string }[] = [
-    { id: 'horizontal_line', label: 'Horizontal Line', desc: 'Any complete row (5 squares including Free space)' },
-    { id: 'vertical_line', label: 'Vertical Line', desc: 'Any complete column (5 squares including Free space)' },
-    { id: 'diagonal_line', label: 'Diagonal Line', desc: 'Corner to corner line (5 squares including Free space)' },
-    { id: 'four_corners', label: 'Four Corners', desc: 'All 4 outer corner squares (Top-Left, Top-Right, Bottom-Left, Bottom-Right)' },
-    { id: 'blackout', label: 'Full Card / Blackout', desc: 'All 25 squares on the card' },
+    {
+      id: 'horizontal_line',
+      label: 'Horizontal Line',
+      desc: 'Any complete row (5 squares including Free space)',
+    },
+    {
+      id: 'vertical_line',
+      label: 'Vertical Line',
+      desc: 'Any complete column (5 squares including Free space)',
+    },
+    {
+      id: 'diagonal_line',
+      label: 'Diagonal Line',
+      desc: 'Corner to corner line (5 squares including Free space)',
+    },
+    {
+      id: 'four_corners',
+      label: 'Four Corners',
+      desc: 'All 4 outer corner squares (Top-Left, Top-Right, Bottom-Left, Bottom-Right)',
+    },
+    {
+      id: 'blackout',
+      label: 'Full Card / Blackout',
+      desc: 'All 25 squares on the card',
+    },
   ];
 
   return (
-    <div className="max-w-3xl space-y-6">
+    <div className="max-w-4xl space-y-4">
       {/* 1. REGISTRATION CONTROLS CARD */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
-          <div>
-            <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
-              <span>Registration Controls</span>
-              <span
-                className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                  game?.registrationOpen
-                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                    : 'bg-slate-100 text-slate-700 border-slate-300'
-                }`}
-              >
+      <Card padding="md" className="space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-display font-bold text-sm text-[#171717]">
+                Registration Controls
+              </h3>
+              <Badge variant={game?.registrationOpen ? 'success' : 'neutral'}>
                 {game?.registrationOpen ? 'Registration: OPEN' : 'Registration: CLOSED'}
-              </span>
-            </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
+              </Badge>
+            </div>
+            <p className="text-xs text-[#737370]">
               Registration can open only after the game has been configured correctly. Closing registration prevents all new registrations.
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            {/* Open Registration Button */}
-            <button
-              type="button"
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="success"
+              size="sm"
+              loading={actionLoading && canOpenRegistration}
               disabled={actionLoading || !canOpenRegistration}
               onClick={handleOpenRegistrationClick}
-              className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition shadow-xs ${
-                canOpenRegistration
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer active:scale-95'
-                  : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed opacity-60'
-              }`}
+              leftIcon={<DoorOpen className="w-4 h-4" />}
               title={
                 !isConfigured
                   ? 'Registration can open only after the game has been configured correctly.'
@@ -278,151 +286,149 @@ export function GameSetupTab({
                   : 'Open Registration'
               }
             >
-              <DoorOpen className="w-4 h-4" />
-              <span>Open Registration</span>
-            </button>
+              Open Registration
+            </Button>
 
-            {/* Close Registration Button */}
-            <button
-              type="button"
+            <Button
+              variant="warning"
+              size="sm"
+              loading={actionLoading && canCloseRegistration}
               disabled={actionLoading || !canCloseRegistration}
               onClick={handleCloseRegistrationClick}
-              className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition shadow-xs ${
-                canCloseRegistration
-                  ? 'bg-amber-500 hover:bg-amber-600 text-white cursor-pointer active:scale-95'
-                  : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed opacity-60'
-              }`}
+              leftIcon={<DoorClosed className="w-4 h-4" />}
               title={
-                !game?.registrationOpen
-                  ? 'Registration is already closed.'
-                  : 'Close Registration'
+                !game?.registrationOpen ? 'Registration is already closed.' : 'Close Registration'
               }
             >
-              <DoorClosed className="w-4 h-4" />
-              <span>Close Registration</span>
-            </button>
+              Close Registration
+            </Button>
           </div>
         </div>
 
-        {/* State Notice Pill */}
-        <div className="text-[11px] text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-200 flex items-center justify-between">
-          <span>
-            Current Status:{' '}
-            <strong className="text-slate-900 uppercase font-mono">
-              {game?.status ? game.status.replace(/_/g, ' ') : 'UNKNOWN'}
-            </strong>{' '}
-            · Registered Cards:{' '}
-            <strong className="text-slate-900 font-mono">
-              {game?.registeredPlayersCount ?? 0}
-            </strong>
+        <div className="text-xs text-[#525250] bg-[#fafafa] px-3.5 py-2.5 rounded-xl border border-[#e5e5e3] flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-2 flex-wrap">
+            <span>
+              Current Status:{' '}
+              <strong className="text-[#171717] uppercase font-mono">
+                {game?.status ? game.status.replace(/_/g, ' ') : 'UNKNOWN'}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Registered Cards:{' '}
+              <strong className="text-[#171717] font-mono tabular-nums">
+                {game?.registeredPlayersCount ?? 0}
+              </strong>
+            </span>
           </span>
           {game?.registrationOpen ? (
-            <span className="text-emerald-700 font-semibold flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <span className="text-[#15803d] font-semibold">
               Eligible players may register cards
             </span>
           ) : (
-            <span className="text-slate-500">New card registrations are blocked</span>
+            <span className="text-[#737370]">New card registrations are blocked</span>
           )}
         </div>
-      </div>
+      </Card>
 
       {/* 2. GAME SETUP & LOCK PANEL */}
-      <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs">
-        <div className="flex items-center justify-between mb-1">
-          <h3 className="font-bold text-base text-slate-900">Game Configuration</h3>
+      <Card padding="md" className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#e5e5e3] pb-3.5">
+          <div>
+            <h3 className="font-display font-bold text-sm sm:text-base text-[#171717]">
+              Game Configuration
+            </h3>
+            <p className="text-xs text-[#737370] mt-0.5">
+              Configure game title, unique code, winning rule, entry price, and total prize pool before opening registration.
+            </p>
+          </div>
           {isLocked ? (
-            <span className="flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
-              <Lock className="w-3.5 h-3.5 text-amber-700" />
-              <span>Configuration Locked</span>
-            </span>
+            <Badge variant="warning" size="md" icon={<Lock className="w-3.5 h-3.5" />}>
+              Configuration Locked
+            </Badge>
           ) : (
-            <span className="px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+            <Badge variant="primary" size="md">
               Editable (Pre-Registration)
-            </span>
+            </Badge>
           )}
         </div>
-        <p className="text-xs text-slate-500 mb-5">
-          Configure game title, unique code, winning rule, entry price, and total prize pool before opening registration.
-        </p>
 
         {/* MANDATORY EXACT LOCK MESSAGE DISPLAY */}
         {isLocked && (
-          <div className="mb-5 p-4 bg-amber-50 rounded-xl border border-amber-300 flex items-start justify-between gap-3 text-xs text-amber-950 shadow-2xs">
-            <div className="flex items-start gap-3">
-              <Lock className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="p-4 bg-[#fffbeb] rounded-xl border border-[#fde68a] flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs text-[#92400e]">
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 text-[#b45309] shrink-0 mt-0.5" />
               <div>
-                <p className="font-bold text-sm text-amber-900">
+                <p className="font-display font-bold text-sm text-[#171717]">
                   Game setup is locked because registration has opened.
                 </p>
-                <p className="text-[11px] text-amber-800 mt-0.5">
+                <p className="text-xs text-[#92400e] mt-0.5 leading-relaxed">
                   The game code, winning pattern, entry price, and total prize pool are locked to guarantee fair competition. Direct modifications are blocked on both frontend and backend.
                 </p>
               </div>
             </div>
 
-            {/* Authorized, auditable cancellation / reset for rule correction */}
-            <button
-              type="button"
+            <Button
+              variant="outline"
+              size="sm"
               disabled={actionLoading}
               onClick={handleAuthorizedCorrectionReset}
-              className="shrink-0 px-3 py-1.5 bg-white text-amber-900 hover:bg-amber-100 border border-amber-300 rounded-lg font-bold text-xs transition cursor-pointer flex items-center gap-1.5"
+              leftIcon={<RotateCcw className="w-3.5 h-3.5 text-[#b45309]" />}
               title="Reset game configuration for rule correction (audited)"
+              className="shrink-0 bg-white border-[#fde68a] text-[#92400e] hover:bg-[#fef3c7]"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
-              <span>Cancel & Reset for Correction</span>
-            </button>
+              Cancel &amp; Reset for Correction
+            </Button>
           </div>
         )}
 
         {message && (
           <div
-            className={`mb-5 p-3.5 rounded-xl border flex items-start gap-2.5 text-xs ${
+            role={message.type === 'error' ? 'alert' : 'status'}
+            className={`p-3.5 rounded-xl border flex items-start gap-2.5 text-xs font-medium ${
               message.type === 'success'
-                ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                ? 'bg-[#f0fdf4] text-[#166534] border-[#bbf7d0]'
                 : message.type === 'warning'
-                ? 'bg-amber-50 text-amber-900 border-amber-300'
-                : 'bg-rose-50 text-rose-900 border-rose-200'
+                ? 'bg-[#fffbeb] text-[#92400e] border-[#fde68a]'
+                : 'bg-[#fef2f2] text-[#991b1b] border-[#fecaca]'
             }`}
           >
             {message.type === 'success' ? (
-              <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <CheckCircle className="w-4 h-4 text-[#15803d] shrink-0 mt-0.5" />
             ) : message.type === 'warning' ? (
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-4 h-4 text-[#b45309] shrink-0 mt-0.5" />
             ) : (
-              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <AlertCircle className="w-4 h-4 text-[#dc2626] shrink-0 mt-0.5" />
             )}
             <span>{message.text}</span>
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4 text-xs">
-          <div>
-            <label className="font-bold text-slate-800 block mb-1">Unique Game Code</label>
-            <input
-              type="text"
-              disabled={isLocked}
-              value={gameCode}
-              onChange={(e) => setGameCode(e.target.value.toLowerCase())}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition disabled:opacity-60 disabled:cursor-not-allowed disabled:bg-slate-100"
-              placeholder="e.g. bg009a2b7"
-            />
-          </div>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <Input
+            type="text"
+            tabular
+            disabled={isLocked}
+            label="Unique Game Code"
+            value={gameCode}
+            onChange={(e) => setGameCode(e.target.value.toLowerCase())}
+            placeholder="e.g. bg009a2b7"
+          />
 
-          <div>
-            <label className="font-bold text-slate-800 block mb-1.5">
+          <div className="space-y-1.5">
+            <label className="font-display font-semibold text-[#171717] block text-xs">
               Active Winning Rule (Strict 1-Rule Tournament)
             </label>
-            <div className="space-y-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {rules.map((r) => (
                 <label
                   key={r.id}
-                  className={`flex items-start gap-3 p-3 rounded-xl border transition ${
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border transition-colors ${
                     isLocked ? 'cursor-not-allowed opacity-75' : 'cursor-pointer'
                   } ${
                     activeRule === r.id
-                      ? 'bg-blue-50/70 border-blue-400 text-blue-950 shadow-2xs'
-                      : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-700'
+                      ? 'bg-[#faf6e8] border-[#8a6e0b] text-[#171717]'
+                      : 'bg-[#fafafa] border-[#e5e5e3] hover:bg-[#ededed] text-[#525250]'
                   }`}
                 >
                   <input
@@ -432,84 +438,84 @@ export function GameSetupTab({
                     value={r.id}
                     checked={activeRule === r.id}
                     onChange={() => setActiveRule(r.id)}
-                    className="mt-0.5 text-blue-600"
+                    className="mt-0.5 accent-[#8a6e0b]"
                   />
-                  <div>
-                    <span className="font-bold block text-xs">{r.label}</span>
-                    <span className="text-[11px] text-slate-500">{r.desc}</span>
+                  <div className="min-w-0">
+                    <span className="font-display font-bold block text-xs text-[#171717]">
+                      {r.label}
+                    </span>
+                    <span className="text-[11px] text-[#737370] leading-snug block mt-0.5">
+                      {r.desc}
+                    </span>
                   </div>
                 </label>
               ))}
             </div>
           </div>
 
-          {/* Total Prize Pool and Entry Price Inputs */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-            <div>
-              <label className="font-bold text-slate-800 block mb-1">Total Prize Pool ($)</label>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                disabled={isLocked}
-                value={prizePool}
-                onChange={(e) => setPrizePool(e.target.value)}
-                placeholder="Enter prize pool amount"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition disabled:opacity-60 disabled:cursor-not-allowed disabled:bg-slate-100"
-              />
-              <span className="text-[10px] text-slate-400 mt-0.5 block">Entire tournament pool amount (given by host only)</span>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-1">
+            <Input
+              type="number"
+              step="any"
+              min="0"
+              tabular
+              disabled={isLocked}
+              label="Total Prize Pool ($)"
+              hint="Entire tournament pool amount (given by host only)"
+              value={prizePool}
+              onChange={(e) => setPrizePool(e.target.value)}
+              placeholder="Enter prize pool amount"
+            />
 
-            <div>
-              <label className="font-bold text-slate-800 block mb-1">Entry Price ($)</label>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                disabled={isLocked}
-                value={entryPrice}
-                onChange={(e) => setEntryPrice(e.target.value)}
-                placeholder="0.00"
-                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition disabled:opacity-60 disabled:cursor-not-allowed disabled:bg-slate-100"
-              />
-              <span className="text-[10px] text-slate-400 mt-0.5 block">Card purchase cost</span>
-            </div>
-          </div>
+            <Input
+              type="number"
+              step="any"
+              min="0"
+              tabular
+              disabled={isLocked}
+              label="Entry Price ($)"
+              hint="Card purchase cost"
+              value={entryPrice}
+              onChange={(e) => setEntryPrice(e.target.value)}
+              placeholder="0.00"
+            />
 
-          <div>
-            <label className="font-bold text-slate-800 block mb-1">Auto-Call Interval (Seconds)</label>
-            <input
+            <Input
               type="number"
               min="5"
               max="15"
+              tabular
               disabled={isLocked}
+              label="Auto-Call Interval (Seconds)"
+              hint="Draw pace between 5 and 15 seconds"
               value={interval}
               onChange={(e) => setInterval(e.target.value)}
-              className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition disabled:opacity-60 disabled:cursor-not-allowed disabled:bg-slate-100"
             />
           </div>
 
-          <div className="pt-4 border-t border-slate-200 flex items-center justify-between">
-            <button
-              type="button"
+          <div className="pt-4 border-t border-[#e5e5e3] flex flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="outline"
+              size="sm"
               disabled={isLocked || actionLoading}
               onClick={() => onResetGame()}
-              className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Reset to Defaults
-            </button>
+            </Button>
 
-            <button
+            <Button
               type="submit"
+              variant="primary"
+              size="md"
+              loading={saving}
               disabled={saving || isLocked || actionLoading}
-              className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              leftIcon={<Save className="w-4 h-4" />}
             >
-              <Save className="w-4 h-4" />
-              <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
-            </button>
+              {saving ? 'Saving...' : 'Save Configuration'}
+            </Button>
           </div>
         </form>
-      </div>
+      </Card>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Shield, Save, CheckCircle2, Sliders, Bell, AlertTriangle } from 'lucide-react';
+import { Shield, Save, CheckCircle2, Sliders } from 'lucide-react';
 import { SystemSettings, User } from '../../types/bingo';
+import { Badge, Button, Card, Input } from '../ui';
 
 interface SettingsPermissionsTabProps {
   settings: SystemSettings;
@@ -31,152 +32,152 @@ export function SettingsPermissionsTab({
   };
 
   return (
-    <div className="max-w-4xl space-y-6">
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex items-center justify-between">
-        <div>
-          <h2 className="text-lg font-bold text-slate-800">System Configuration & Policies</h2>
-          <p className="text-xs text-slate-500">Global gameplay timers, limits, and host administrative policies</p>
-        </div>
-        {savedSuccess && (
-          <div className="flex items-center gap-1.5 px-3 py-1 bg-emerald-50 text-emerald-700 text-xs font-semibold rounded-lg border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4" />
-            <span>Settings saved successfully!</span>
+    <div className="max-w-4xl space-y-4">
+      <Card padding="md">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base sm:text-lg font-bold text-[#171717]">
+              System Configuration &amp; Policies
+            </h2>
+            <p className="text-xs text-[#737370] mt-0.5">
+              Global gameplay timers, limits, and host administrative policies
+              {currentUser ? ` · Signed in as ${currentUser.displayName}` : ''}
+            </p>
           </div>
-        )}
-      </div>
+          {savedSuccess && (
+            <Badge variant="success" size="md" icon={<CheckCircle2 className="w-3.5 h-3.5" />}>
+              Settings saved successfully!
+            </Badge>
+          )}
+        </div>
+      </Card>
 
-      <form onSubmit={handleSubmit} className="space-y-6">
+      <form onSubmit={handleSubmit} className="space-y-4">
         {/* Gameplay Timings */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-            <Sliders className="w-5 h-5 text-blue-600" />
-            <h3 className="font-bold text-slate-800 text-sm">Timings & Interval Rules</h3>
+        <Card padding="md" className="space-y-4">
+          <div className="flex items-center gap-2 border-b border-[#e5e5e3] pb-3">
+            <Sliders className="w-4 h-4 text-[#8a6e0b]" />
+            <h3 className="font-display font-bold text-[#171717] text-sm">
+              Timings &amp; Interval Rules
+            </h3>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">
-                Default Auto-Call Interval (seconds)
-              </label>
-              <input
-                type="number"
-                min="5"
-                max="20"
-                value={formData.defaultAutoCallInterval}
-                onChange={(e) =>
-                  setFormData({ ...formData, defaultAutoCallInterval: Number(e.target.value) })
-                }
-                className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-              />
-              <span className="text-[10px] text-slate-400">Pace between ball draws (5 - 20s). Default: 7s.</span>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Input
+              type="number"
+              min="5"
+              max="20"
+              tabular
+              label="Default Auto-Call Interval (seconds)"
+              hint="Pace between ball draws (5 - 20s). Default: 7s."
+              value={formData.defaultAutoCallInterval}
+              onChange={(e) =>
+                setFormData({ ...formData, defaultAutoCallInterval: Number(e.target.value) })
+              }
+            />
 
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">
-                Max Cards Per Player
-              </label>
-              <input
-                type="number"
-                min="1"
-                max="24"
-                value={formData.maxCardsPerPlayer}
-                onChange={(e) =>
-                  setFormData({ ...formData, maxCardsPerPlayer: Number(e.target.value) })
-                }
-                className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-              />
-              <span className="text-[10px] text-slate-400">Maximum registered cards allowed per user session.</span>
-            </div>
+            <Input
+              type="number"
+              min="1"
+              max="24"
+              tabular
+              label="Max Cards Per Player"
+              hint="Maximum registered cards allowed per user session."
+              value={formData.maxCardsPerPlayer}
+              onChange={(e) =>
+                setFormData({ ...formData, maxCardsPerPlayer: Number(e.target.value) })
+              }
+            />
 
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">
-                Pre-Game Countdown Duration (seconds)
-              </label>
-              <input
-                type="number"
-                min="10"
-                max="60"
-                value={formData.countdownDurationSeconds}
-                onChange={(e) =>
-                  setFormData({ ...formData, countdownDurationSeconds: Number(e.target.value) })
-                }
-                className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-              />
-              <span className="text-[10px] text-slate-400">Official preparation timer before ball draws begin (15s).</span>
-            </div>
+            <Input
+              type="number"
+              min="10"
+              max="60"
+              tabular
+              label="Pre-Game Countdown Duration (seconds)"
+              hint="Official preparation timer before ball draws begin (15s)."
+              value={formData.countdownDurationSeconds}
+              onChange={(e) =>
+                setFormData({ ...formData, countdownDurationSeconds: Number(e.target.value) })
+              }
+            />
 
-            <div>
-              <label className="font-bold text-slate-700 block mb-1">
-                Winner Claim Window Duration (seconds)
-              </label>
-              <input
-                type="number"
-                min="10"
-                max="30"
-                value={formData.claimWindowDurationSeconds}
-                onChange={(e) =>
-                  setFormData({ ...formData, claimWindowDurationSeconds: Number(e.target.value) })
-                }
-                className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-              />
-              <span className="text-[10px] text-slate-400">Time window when a player claims Bingo (15s).</span>
-            </div>
+            <Input
+              type="number"
+              min="10"
+              max="30"
+              tabular
+              label="Winner Claim Window Duration (seconds)"
+              hint="Time window when a player claims Bingo (15s)."
+              value={formData.claimWindowDurationSeconds}
+              onChange={(e) =>
+                setFormData({ ...formData, claimWindowDurationSeconds: Number(e.target.value) })
+              }
+            />
           </div>
-        </div>
+        </Card>
 
         {/* Security & Enforcement */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs space-y-4">
-          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-            <Shield className="w-5 h-5 text-indigo-600" />
-            <h3 className="font-bold text-slate-800 text-sm">Security & Claim Verification Policies</h3>
+        <Card padding="md" className="space-y-4">
+          <div className="flex items-center gap-2 border-b border-[#e5e5e3] pb-3">
+            <Shield className="w-4 h-4 text-[#ba2961]" />
+            <h3 className="font-display font-bold text-[#171717] text-sm">
+              Security &amp; Claim Verification Policies
+            </h3>
           </div>
 
           <div className="space-y-3 text-xs">
-            <label className="flex items-start gap-3 cursor-pointer p-3 rounded-xl border border-slate-100 hover:bg-slate-50 transition">
+            <label className="flex items-start gap-3 cursor-pointer p-3.5 rounded-xl border border-[#e5e5e3] bg-[#fafafa] hover:bg-[#ededed]/60 transition-colors">
               <input
                 type="checkbox"
                 checked={formData.autoBlockFalseClaims}
                 onChange={(e) =>
                   setFormData({ ...formData, autoBlockFalseClaims: e.target.checked })
                 }
-                className="mt-0.5 rounded text-blue-600 focus:ring-blue-500"
+                className="mt-0.5 h-4 w-4 rounded accent-[#8a6e0b] cursor-pointer"
               />
               <div>
-                <span className="font-bold text-slate-800 block">Strict Auto-Block for Fraudulent Claims</span>
-                <span className="text-slate-500 text-[11px]">
+                <span className="font-display font-bold text-[#171717] block">
+                  Strict Auto-Block for Fraudulent Claims
+                </span>
+                <span className="text-[#525250] text-[11px] leading-relaxed">
                   Automatically block any card that claims Bingo without meeting official verified numbers or winning patterns.
                 </span>
               </div>
             </label>
 
-            <label className="flex items-start gap-3 cursor-pointer p-3 rounded-xl border border-slate-100 hover:bg-slate-50 transition">
+            <label className="flex items-start gap-3 cursor-pointer p-3.5 rounded-xl border border-[#e5e5e3] bg-[#fafafa] hover:bg-[#ededed]/60 transition-colors">
               <input
                 type="checkbox"
                 checked={formData.announcementsEnabled}
                 onChange={(e) =>
                   setFormData({ ...formData, announcementsEnabled: e.target.checked })
                 }
-                className="mt-0.5 rounded text-blue-600 focus:ring-blue-500"
+                className="mt-0.5 h-4 w-4 rounded accent-[#8a6e0b] cursor-pointer"
               />
               <div>
-                <span className="font-bold text-slate-800 block">Broadcast Live Announcements</span>
-                <span className="text-slate-500 text-[11px]">
+                <span className="font-display font-bold text-[#171717] block">
+                  Broadcast Live Announcements
+                </span>
+                <span className="text-[#525250] text-[11px] leading-relaxed">
                   Deliver real-time text announcements and notifications to all active player dashboards.
                 </span>
               </div>
             </label>
           </div>
-        </div>
+        </Card>
 
-        <div className="flex items-center justify-end gap-3 pt-2">
-          <button
+        <div className="flex items-center justify-end gap-3 pt-1">
+          <Button
             type="submit"
+            variant="primary"
+            size="md"
+            loading={saving}
             disabled={saving}
-            className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-xs cursor-pointer transition"
+            leftIcon={<Save className="w-4 h-4" />}
           >
-            <Save className="w-4 h-4" />
-            <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
-          </button>
+            {saving ? 'Saving...' : 'Save Configuration'}
+          </Button>
         </div>
       </form>
     </div>

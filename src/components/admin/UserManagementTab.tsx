@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Users,
   UserPlus,
@@ -13,11 +13,33 @@ import {
   Gamepad2,
   CheckCircle2,
   AlertCircle,
-  X,
   CreditCard,
   UserCheck,
+  KeyRound,
+  Copy,
+  Check,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { User } from '../../types/bingo';
+import { authFetch } from '../../utils/apiClient';
+import {
+  Badge,
+  Button,
+  Card,
+  Dialog,
+  DialogBody,
+  DialogFooter,
+  Input,
+  Select,
+  Table,
+  TableBody,
+  TableCell,
+  TableEmpty,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '../ui';
 
 export type UserWithStats = User & {
   cardsCount?: number;
@@ -31,6 +53,8 @@ interface UserManagementTabProps {
   onRefresh: () => void;
 }
 
+const PAGE_SIZE = 25;
+
 export function UserManagementTab({
   users,
   currentUser,
@@ -39,17 +63,27 @@ export function UserManagementTab({
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | 'player' | 'host' | 'admin'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'balance' | 'wins' | 'games'>('name');
+  const [page, setPage] = useState(1);
 
   // Modals state
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserWithStats | null>(null);
   const [balanceUser, setBalanceUser] = useState<UserWithStats | null>(null);
   const [deletingUser, setDeletingUser] = useState<UserWithStats | null>(null);
+  const [resetStatsUser, setResetStatsUser] = useState<UserWithStats | null>(null);
+  const [resetCodeModal, setResetCodeModal] = useState<{
+    username: string;
+    displayName: string;
+    resetToken: string;
+    expiresAt: number;
+  } | null>(null);
+  const [copiedResetCode, setCopiedResetCode] = useState(false);
 
   // Form states
   const [newUsername, setNewUsername] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newEmail, setNewEmail] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<'player' | 'host' | 'admin'>('player');
   const [newBalance, setNewBalance] = useState('100.00');
 
@@ -57,7 +91,6 @@ export function UserManagementTab({
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editRole, setEditRole] = useState<'player' | 'host' | 'admin'>('player');
-  const [editBalance, setEditBalance] = useState('0');
 
   // Balance adjust states
   const [adjustType, setAdjustType] = useState<'add' | 'deduct'>('add');
@@ -73,35 +106,43 @@ export function UserManagementTab({
     setTimeout(() => setFeedback(null), 4000);
   };
 
-  // Filter and sort users
-  const filteredUsers = users
-    .filter((u) => {
-      const q = search.toLowerCase();
-      const matchesSearch =
-        u.displayName.toLowerCase().includes(q) ||
-        u.username.toLowerCase().includes(q) ||
-        u.email.toLowerCase().includes(q) ||
-        u.id.toLowerCase().includes(q);
+  const filteredUsers = useMemo(() => {
+    return users
+      .filter((u) => {
+        const q = search.toLowerCase();
+        const matchesSearch =
+          u.displayName.toLowerCase().includes(q) ||
+          u.username.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q) ||
+          u.id.toLowerCase().includes(q);
 
-      if (!matchesSearch) return false;
-      if (roleFilter !== 'all' && u.role !== roleFilter) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      if (sortBy === 'name') return a.displayName.localeCompare(b.displayName);
-      if (sortBy === 'balance') return (b.balance || 0) - (a.balance || 0);
-      if (sortBy === 'wins') return (b.stats?.bingosWon || 0) - (a.stats?.bingosWon || 0);
-      if (sortBy === 'games') return (b.stats?.gamesPlayed || 0) - (a.stats?.gamesPlayed || 0);
-      return 0;
-    });
+        if (!matchesSearch) return false;
+        if (roleFilter !== 'all' && u.role !== roleFilter) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortBy === 'name') return a.displayName.localeCompare(b.displayName);
+        if (sortBy === 'balance') return (b.balance || 0) - (a.balance || 0);
+        if (sortBy === 'wins') return (b.stats?.bingosWon || 0) - (a.stats?.bingosWon || 0);
+        if (sortBy === 'games') return (b.stats?.gamesPlayed || 0) - (a.stats?.gamesPlayed || 0);
+        return 0;
+      });
+  }, [users, search, roleFilter, sortBy]);
 
-  // Calculate summary metrics
+  useEffect(() => {
+    setPage(1);
+  }, [search, roleFilter, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredUsers.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pagedUsers = filteredUsers.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  // Summary metrics
   const totalUsersCount = users.length;
   const playersCount = users.filter((u) => u.role === 'player').length;
   const staffCount = users.filter((u) => u.role === 'host' || u.role === 'admin').length;
   const totalBalance = users.reduce((sum, u) => sum + (u.balance || 0), 0);
 
-  // Handlers
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUsername.trim() || !newDisplayName.trim()) {
@@ -109,20 +150,26 @@ export function UserManagementTab({
       return;
     }
 
+    if (newPassword && newPassword.length < 6) {
+      showFeedback(
+        'Initial password must be at least 6 characters (or leave blank to generate one).',
+        'error'
+      );
+      return;
+    }
+
     setActionLoading(true);
     try {
-      const res = await fetch('/api/admin/users', {
+      const res = await authFetch('/api/admin/users', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-admin-1',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           username: newUsername.trim(),
           displayName: newDisplayName.trim(),
           email: newEmail.trim(),
           role: newRole,
           balance: parseFloat(newBalance) || 0,
+          password: newPassword || undefined,
         }),
       });
 
@@ -134,6 +181,7 @@ export function UserManagementTab({
       setNewUsername('');
       setNewDisplayName('');
       setNewEmail('');
+      setNewPassword('');
       setNewBalance('100.00');
       onRefresh();
     } catch (err: any) {
@@ -148,7 +196,6 @@ export function UserManagementTab({
     setEditDisplayName(user.displayName);
     setEditEmail(user.email);
     setEditRole(user.role);
-    setEditBalance(user.balance.toString());
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -157,17 +204,13 @@ export function UserManagementTab({
 
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/admin/users/${editingUser.id}/update`, {
+      const res = await authFetch(`/api/admin/users/${editingUser.id}/update`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-admin-1',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           displayName: editDisplayName.trim(),
           email: editEmail.trim(),
           role: editRole,
-          balance: parseFloat(editBalance) || 0,
         }),
       });
 
@@ -195,12 +238,9 @@ export function UserManagementTab({
 
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/admin/users/${balanceUser.id}/adjust-balance`, {
+      const res = await authFetch(`/api/admin/users/${balanceUser.id}/adjust-balance`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-admin-1',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount,
           type: adjustType,
@@ -212,7 +252,7 @@ export function UserManagementTab({
       if (!res.ok) throw new Error(data.error || 'Failed to adjust balance.');
 
       showFeedback(
-        `${adjustType === 'add' ? 'Credited' : 'Deducted'} $${amount.toFixed(2)} to ${balanceUser.displayName}! New balance: $${data.newBalance.toFixed(2)}`,
+        `${adjustType === 'add' ? 'Credited' : 'Deducted'} ${amount.toFixed(2)} ETB to ${balanceUser.displayName}! New balance: ${data.newBalance.toFixed(2)} ETB`,
         'success'
       );
       setBalanceUser(null);
@@ -225,28 +265,54 @@ export function UserManagementTab({
     }
   };
 
-  const handleResetStats = async (user: UserWithStats) => {
-    if (!window.confirm(`Are you sure you want to reset tournament gameplay stats for "${user.displayName}"?`)) {
-      return;
-    }
-
+  const handleConfirmResetStats = async () => {
+    if (!resetStatsUser) return;
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/admin/users/${user.id}/reset-stats`, {
+      const res = await authFetch(`/api/admin/users/${resetStatsUser.id}/reset-stats`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-admin-1',
-        },
+        headers: { 'Content-Type': 'application/json' },
       });
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to reset stats.');
 
-      showFeedback(`Stats reset for ${user.displayName}.`, 'success');
+      showFeedback(`Stats reset for ${resetStatsUser.displayName}.`, 'success');
+      setResetStatsUser(null);
       onRefresh();
     } catch (err: any) {
       showFeedback(err.message || 'Error resetting stats.', 'error');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleIssuePasswordReset = async (user: UserWithStats) => {
+    if (actionLoading) return;
+    setActionLoading(true);
+    setCopiedResetCode(false);
+    try {
+      const res = await authFetch(
+        `/api/admin/users/${encodeURIComponent(user.id)}/reset-password`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to issue password reset code.');
+      setResetCodeModal({
+        username: data.username || user.username,
+        displayName: user.displayName,
+        resetToken: data.resetToken,
+        expiresAt: Number(data.expiresAt || Date.now() + 15 * 60 * 1000),
+      });
+      showFeedback(
+        `One-time password reset code issued for @${user.username}. Existing sessions revoked.`,
+        'success'
+      );
+    } catch (err: any) {
+      showFeedback(err.message || 'Error issuing password reset.', 'error');
     } finally {
       setActionLoading(false);
     }
@@ -256,12 +322,9 @@ export function UserManagementTab({
     if (!deletingUser) return;
     setActionLoading(true);
     try {
-      const res = await fetch(`/api/admin/users/${deletingUser.id}`, {
+      const res = await authFetch(`/api/admin/users/${deletingUser.id}`, {
         method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-admin-1',
-        },
+        headers: { 'Content-Type': 'application/json' },
       });
 
       const data = await res.json();
@@ -277,21 +340,24 @@ export function UserManagementTab({
     }
   };
 
+  const roleBadgeVariant = (role: User['role']) =>
+    role === 'admin' ? 'secondary' : role === 'host' ? 'warning' : 'primary';
+
   return (
-    <div className="space-y-5">
-      {/* Feedback banner */}
+    <div className="space-y-4">
       {feedback && (
         <div
-          className={`p-3.5 rounded-xl border flex items-center gap-2 text-xs font-semibold animate-in fade-in duration-200 ${
+          role={feedback.type === 'error' ? 'alert' : 'status'}
+          className={`p-3.5 rounded-xl border flex items-center gap-2 text-xs font-medium ${
             feedback.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
+              ? 'bg-[#f0fdf4] border-[#bbf7d0] text-[#166534]'
+              : 'bg-[#fef2f2] border-[#fecaca] text-[#991b1b]'
           }`}
         >
           {feedback.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-[#15803d]" />
           ) : (
-            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+            <AlertCircle className="w-4 h-4 shrink-0 text-[#dc2626]" />
           )}
           <span>{feedback.text}</span>
         </div>
@@ -299,583 +365,714 @@ export function UserManagementTab({
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
-            <Users className="w-5 h-5" />
+        <Card padding="sm" className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-[#ededed] text-[#171717] flex items-center justify-center shrink-0">
+            <Users className="w-4 h-4" />
           </div>
           <div>
-            <div className="text-[11px] font-bold uppercase text-slate-400">Total Users</div>
-            <div className="text-lg font-black text-slate-800">{totalUsersCount}</div>
+            <div className="text-[11px] font-display font-semibold text-[#737370]">Total Users</div>
+            <div className="text-lg font-bold font-mono tabular-nums text-[#171717]">
+              {totalUsersCount}
+            </div>
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
-            <UserCheck className="w-5 h-5" />
+        <Card padding="sm" className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-[#faf6e8] border border-[#e5d8a7] text-[#8a6e0b] flex items-center justify-center shrink-0">
+            <UserCheck className="w-4 h-4" />
           </div>
           <div>
-            <div className="text-[11px] font-bold uppercase text-slate-400">Players</div>
-            <div className="text-lg font-black text-slate-800">{playersCount}</div>
+            <div className="text-[11px] font-display font-semibold text-[#737370]">Players</div>
+            <div className="text-lg font-bold font-mono tabular-nums text-[#171717]">
+              {playersCount}
+            </div>
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
-            <Shield className="w-5 h-5" />
+        <Card padding="sm" className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-[#fdf2f6] border border-[#f4c4d6] text-[#ba2961] flex items-center justify-center shrink-0">
+            <Shield className="w-4 h-4" />
           </div>
           <div>
-            <div className="text-[11px] font-bold uppercase text-slate-400">Hosts & Admins</div>
-            <div className="text-lg font-black text-slate-800">{staffCount}</div>
+            <div className="text-[11px] font-display font-semibold text-[#737370]">
+              Hosts &amp; Admins
+            </div>
+            <div className="text-lg font-bold font-mono tabular-nums text-[#171717]">
+              {staffCount}
+            </div>
           </div>
-        </div>
+        </Card>
 
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
-            <DollarSign className="w-5 h-5" />
+        <Card padding="sm" className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-[#f0fdf4] border border-[#bbf7d0] text-[#15803d] flex items-center justify-center shrink-0">
+            <DollarSign className="w-4 h-4" />
           </div>
-          <div>
-            <div className="text-[11px] font-bold uppercase text-slate-400">Total Balances</div>
-            <div className="text-lg font-black text-emerald-700">${totalBalance.toFixed(2)}</div>
+          <div className="min-w-0">
+            <div className="text-[11px] font-display font-semibold text-[#737370]">
+              Total Balances
+            </div>
+            <div className="text-lg font-bold font-mono tabular-nums text-[#15803d] truncate">
+              {totalBalance.toFixed(2)} ETB
+            </div>
           </div>
-        </div>
+        </Card>
       </div>
 
       {/* Action / Search Bar */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-          <div className="relative flex-1 max-w-xs">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
+      <Card padding="sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0 sm:min-w-[240px]">
+            <Input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by name, username, email..."
-              className="w-full pl-9 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
+              leftAddon={<Search className="w-4 h-4" />}
+              containerClassName="w-full sm:flex-1 sm:min-w-[200px] sm:max-w-xs"
             />
+
+            <div className="w-full sm:w-36">
+              <Select
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value as any)}
+                aria-label="Filter users by role"
+              >
+                <option value="all">All Roles ({users.length})</option>
+                <option value="player">Players only</option>
+                <option value="host">Hosts only</option>
+                <option value="admin">Admins only</option>
+              </Select>
+            </div>
+
+            <div className="w-full sm:w-40">
+              <Select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                aria-label="Sort users"
+              >
+                <option value="name">Sort by Name</option>
+                <option value="balance">Sort by Balance</option>
+                <option value="wins">Sort by Bingos Won</option>
+                <option value="games">Sort by Games</option>
+              </Select>
+            </div>
+
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onRefresh}
+              leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+            >
+              Refresh
+            </Button>
           </div>
 
-          <select
-            value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value as any)}
-            className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => setIsAddModalOpen(true)}
+            leftIcon={<UserPlus className="w-4 h-4" />}
           >
-            <option value="all">All Roles ({users.length})</option>
-            <option value="player">Players only</option>
-            <option value="host">Hosts only</option>
-            <option value="admin">Admins only</option>
-          </select>
-
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as any)}
-            className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold cursor-pointer"
-          >
-            <option value="name">Sort by Name</option>
-            <option value="balance">Sort by Balance</option>
-            <option value="wins">Sort by Bingos Won</option>
-            <option value="games">Sort by Games</option>
-          </select>
-
-          <button
-            onClick={onRefresh}
-            className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl transition cursor-pointer"
-            title="Refresh Users"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
+            Add New User
+          </Button>
         </div>
+      </Card>
 
-        <button
-          onClick={() => setIsAddModalOpen(true)}
-          className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition shadow-xs cursor-pointer"
-        >
-          <UserPlus className="w-4 h-4" />
-          <span>Add New User</span>
-        </button>
-      </div>
-
-      {/* Users Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
-              <tr>
-                <th className="px-4 py-3">User</th>
-                <th className="px-4 py-3">Role</th>
-                <th className="px-4 py-3">Wallet Balance</th>
-                <th className="px-4 py-3">Gameplay Stats</th>
-                <th className="px-4 py-3">Active Cards</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 font-medium">
-              {filteredUsers.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="text-center py-8 text-slate-400">
-                    No users found matching your criteria.
-                  </td>
-                </tr>
+      {/* Users Table & Mobile Layout */}
+      <Card padding="none" className="overflow-hidden">
+        <div className="hidden md:block">
+          <Table className="border-0 rounded-none shadow-none">
+            <TableHeader>
+              <TableRow>
+                <TableHead>User</TableHead>
+                <TableHead>Role</TableHead>
+                <TableHead>Wallet Balance</TableHead>
+                <TableHead>Gameplay Stats</TableHead>
+                <TableHead>Active Cards</TableHead>
+                <TableHead align="right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {pagedUsers.length === 0 ? (
+                <TableEmpty colSpan={6} title="No users found matching your criteria." />
               ) : (
-                filteredUsers.map((u) => {
+                pagedUsers.map((u) => {
                   const isCurrentAdmin = u.id === currentUser?.id;
                   return (
-                    <tr key={u.id} className="hover:bg-slate-50/70 transition">
-                      <td className="px-4 py-3">
+                    <TableRow key={u.id}>
+                      <TableCell>
                         <div className="flex items-center gap-2.5">
                           <div
-                            className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs text-white shrink-0 ${
+                            className={`w-8 h-8 rounded-lg flex items-center justify-center font-display font-bold text-xs shrink-0 ${
                               u.role === 'admin'
-                                ? 'bg-purple-600'
+                                ? 'bg-[#fdf2f6] text-[#ba2961] border border-[#f4c4d6]'
                                 : u.role === 'host'
-                                ? 'bg-amber-600'
-                                : 'bg-blue-600'
+                                ? 'bg-[#fffbeb] text-[#b45309] border border-[#fde68a]'
+                                : 'bg-[#faf6e8] text-[#8a6e0b] border border-[#e5d8a7]'
                             }`}
                           >
                             {u.displayName.charAt(0).toUpperCase()}
                           </div>
                           <div>
-                            <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                            <div className="font-display font-bold text-[#171717] flex items-center gap-1.5">
                               <span>{u.displayName}</span>
-                              {isCurrentAdmin && (
-                                <span className="text-[9px] bg-slate-100 text-slate-600 font-bold px-1.5 py-0.2 rounded-full border border-slate-200">
-                                  You
-                                </span>
-                              )}
+                              {isCurrentAdmin && <Badge variant="neutral">You</Badge>}
                             </div>
-                            <div className="text-[11px] text-slate-400 font-mono">
-                              @{u.username} • {u.email}
+                            <div className="text-[11px] text-[#737370] font-mono">
+                              @{u.username} · {u.email}
                             </div>
                           </div>
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td className="px-4 py-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                            u.role === 'admin'
-                              ? 'bg-purple-100 text-purple-800'
-                              : u.role === 'host'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-indigo-100 text-indigo-800'
-                          }`}
-                        >
+                      <TableCell>
+                        <Badge variant={roleBadgeVariant(u.role)} className="uppercase">
                           {u.role}
-                        </span>
-                      </td>
+                        </Badge>
+                      </TableCell>
 
-                      <td className="px-4 py-3">
-                        <div className="font-mono font-bold text-slate-900 flex items-center gap-1.5">
-                          <span>${(u.balance || 0).toFixed(2)}</span>
-                          <button
+                      <TableCell>
+                        <div className="font-mono tabular-nums font-bold text-[#171717] flex items-center gap-1.5">
+                          <span>{(u.balance || 0).toFixed(2)} ETB</span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
                             onClick={() => {
                               setBalanceUser(u);
                               setAdjustAmount('25.00');
                               setAdjustType('add');
                             }}
-                            className="p-1 hover:bg-slate-100 rounded text-slate-400 hover:text-slate-600 transition cursor-pointer"
                             title="Adjust Balance"
+                            aria-label={`Adjust balance for ${u.displayName}`}
                           >
-                            <DollarSign className="w-3.5 h-3.5" />
-                          </button>
+                            <DollarSign className="w-3.5 h-3.5 text-[#8a6e0b]" />
+                          </Button>
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-3 text-[11px] text-slate-600">
+                      <TableCell>
+                        <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-[#525250]">
                           <span className="flex items-center gap-1" title="Games Played">
-                            <Gamepad2 className="w-3.5 h-3.5 text-slate-400" />
+                            <Gamepad2 className="w-3.5 h-3.5 text-[#737370]" />
                             <span>{u.stats?.gamesPlayed || 0}</span>
                           </span>
-                          <span className="flex items-center gap-1 text-amber-700 font-bold" title="Bingos Won">
-                            <Trophy className="w-3.5 h-3.5 text-amber-500" />
+                          <span
+                            className="flex items-center gap-1 text-[#8a6e0b] font-bold"
+                            title="Bingos Won"
+                          >
+                            <Trophy className="w-3.5 h-3.5" />
                             <span>{u.stats?.bingosWon || 0}</span>
                           </span>
                         </div>
-                      </td>
+                      </TableCell>
 
-                      <td className="px-4 py-3 font-mono text-slate-600">
+                      <TableCell className="font-mono tabular-nums text-[#525250]">
                         <span>{u.registeredCardsCount || 0} registered</span>
                         {Boolean(u.blockedCardsCount) && (
-                          <span className="ml-1.5 text-rose-600 font-bold">
+                          <span className="ml-1.5 text-[#dc2626] font-bold">
                             ({u.blockedCardsCount} blocked)
                           </span>
                         )}
-                      </td>
+                      </TableCell>
 
-                      <td className="px-4 py-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
+                      <TableCell align="right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="xs"
                             onClick={() => handleOpenEdit(u)}
-                            className="p-1.5 hover:bg-blue-50 text-slate-500 hover:text-blue-600 rounded-lg transition cursor-pointer"
                             title="Edit User"
+                            aria-label={`Edit ${u.displayName}`}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          </Button>
 
-                          <button
-                            onClick={() => handleResetStats(u)}
-                            className="p-1.5 hover:bg-amber-50 text-slate-500 hover:text-amber-600 rounded-lg transition cursor-pointer"
-                            title="Reset Gameplay Stats"
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => handleIssuePasswordReset(u)}
+                            disabled={actionLoading}
+                            title="Issue One-Time Password Reset Code"
+                            aria-label={`Reset password for ${u.displayName}`}
                           >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
+                            <KeyRound className="w-3.5 h-3.5 text-[#8a6e0b]" />
+                          </Button>
+
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => setResetStatsUser(u)}
+                            title="Reset Gameplay Stats"
+                            aria-label={`Reset stats for ${u.displayName}`}
+                          >
+                            <RotateCcw className="w-3.5 h-3.5 text-[#b45309]" />
+                          </Button>
 
                           {!isCurrentAdmin && (
-                            <button
+                            <Button
+                              variant="ghost"
+                              size="xs"
                               onClick={() => setDeletingUser(u)}
-                              className="p-1.5 hover:bg-rose-50 text-slate-500 hover:text-rose-600 rounded-lg transition cursor-pointer"
                               title="Delete User"
+                              aria-label={`Delete ${u.displayName}`}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                              <Trash2 className="w-3.5 h-3.5 text-[#dc2626]" />
+                            </Button>
                           )}
                         </div>
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   );
                 })
               )}
-            </tbody>
-          </table>
+            </TableBody>
+          </Table>
         </div>
-      </div>
+
+        {/* Mobile Cards */}
+        <div className="md:hidden divide-y divide-[#e5e5e3]">
+          {pagedUsers.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[#737370]">
+              No users found matching your criteria.
+            </div>
+          ) : (
+            pagedUsers.map((u) => {
+              const isCurrentAdmin = u.id === currentUser?.id;
+              return (
+                <div key={u.id} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-display font-bold text-[#171717] flex items-center gap-1.5">
+                        <span className="truncate">{u.displayName}</span>
+                        {isCurrentAdmin && <Badge variant="neutral">You</Badge>}
+                      </div>
+                      <div className="font-mono text-[11px] text-[#737370] truncate">
+                        @{u.username} · {u.email}
+                      </div>
+                    </div>
+                    <Badge variant={roleBadgeVariant(u.role)} className="uppercase">
+                      {u.role}
+                    </Badge>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#525250]">
+                    <span>
+                      {u.stats?.gamesPlayed || 0} games · {u.stats?.bingosWon || 0} wins ·{' '}
+                      {u.registeredCardsCount || 0} cards
+                    </span>
+                    <strong className="text-[#171717]">{(u.balance || 0).toFixed(2)} ETB</strong>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        setBalanceUser(u);
+                        setAdjustAmount('25.00');
+                        setAdjustType('add');
+                      }}
+                    >
+                      Balance
+                    </Button>
+                    <Button variant="outline" size="xs" onClick={() => handleOpenEdit(u)}>
+                      Edit
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={actionLoading}
+                      onClick={() => handleIssuePasswordReset(u)}
+                    >
+                      Reset Code
+                    </Button>
+                    <Button variant="outline" size="xs" onClick={() => setResetStatsUser(u)}>
+                      Reset Stats
+                    </Button>
+                    {!isCurrentAdmin && (
+                      <Button variant="danger" size="xs" onClick={() => setDeletingUser(u)}>
+                        Delete
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-[#e5e5e3] bg-[#fafafa] flex items-center justify-between gap-2 text-xs">
+            <span className="text-[#737370] font-mono tabular-nums">
+              Page {safePage} of {totalPages} · {filteredUsers.length} users
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                leftIcon={<ChevronLeft className="w-3.5 h-3.5" />}
+              >
+                Prev
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                rightIcon={<ChevronRight className="w-3.5 h-3.5" />}
+              >
+                Next
+              </Button>
+            </div>
+          </div>
+        )}
+      </Card>
 
       {/* MODAL 1: ADD USER MODAL */}
-      {isAddModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <UserPlus className="w-4 h-4 text-blue-400" />
-                <h3 className="font-bold text-sm">Add New User Account</h3>
-              </div>
-              <button
-                onClick={() => setIsAddModalOpen(false)}
-                className="p-1 hover:bg-white/10 rounded-lg transition cursor-pointer"
+      <Dialog
+        isOpen={isAddModalOpen}
+        onClose={() => setIsAddModalOpen(false)}
+        size="md"
+        title="Add New User Account"
+        headerIcon={<UserPlus className="w-4 h-4" />}
+      >
+        <form onSubmit={handleCreateUser}>
+          <DialogBody>
+            <Input
+              type="text"
+              required
+              tabular
+              label="Username"
+              value={newUsername}
+              onChange={(e) => setNewUsername(e.target.value.toLowerCase().replace(/\s+/g, '_'))}
+              placeholder="e.g. bingo_star"
+            />
+            <Input
+              type="text"
+              required
+              label="Display Name"
+              value={newDisplayName}
+              onChange={(e) => setNewDisplayName(e.target.value)}
+              placeholder="e.g. Bingo Star"
+            />
+            <Input
+              type="email"
+              label="Email Address"
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              placeholder="e.g. star@bingo.app"
+            />
+            <Input
+              type="password"
+              minLength={6}
+              maxLength={128}
+              label="Initial Password (optional, min 6 chars)"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Leave blank to set via reset code later"
+            />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Select
+                label="Role"
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value as any)}
               >
-                <X className="w-4 h-4 text-slate-400 hover:text-white" />
-              </button>
+                <option value="player">Player</option>
+                <option value="host">Host</option>
+                <option value="admin">Administrator</option>
+              </Select>
+              <Input
+                type="number"
+                step="any"
+                min="0"
+                tabular
+                label="Initial Balance (ETB)"
+                value={newBalance}
+                onChange={(e) => setNewBalance(e.target.value)}
+              />
             </div>
-
-            <form onSubmit={handleCreateUser} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Username *</label>
-                <input
-                  type="text"
-                  required
-                  value={newUsername}
-                  onChange={(e) => setNewUsername(e.target.value.toLowerCase().replace(/\s+/g, '_'))}
-                  placeholder="e.g. bingo_star"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Display Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={newDisplayName}
-                  onChange={(e) => setNewDisplayName(e.target.value)}
-                  placeholder="e.g. Bingo Star"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Email Address</label>
-                <input
-                  type="email"
-                  value={newEmail}
-                  onChange={(e) => setNewEmail(e.target.value)}
-                  placeholder="e.g. star@bingo.app"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Role</label>
-                  <select
-                    value={newRole}
-                    onChange={(e) => setNewRole(e.target.value as any)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:bg-white focus:outline-blue-600 transition cursor-pointer"
-                  >
-                    <option value="player">Player</option>
-                    <option value="host">Host</option>
-                    <option value="admin">Administrator</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Initial Balance ($)</label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={newBalance}
-                    onChange={(e) => setNewBalance(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsAddModalOpen(false)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={actionLoading}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>{actionLoading ? 'Creating...' : 'Create Account'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setIsAddModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              loading={actionLoading}
+              disabled={actionLoading}
+              leftIcon={<UserPlus className="w-3.5 h-3.5" />}
+            >
+              {actionLoading ? 'Creating...' : 'Create Account'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </Dialog>
 
       {/* MODAL 2: EDIT USER MODAL */}
-      {editingUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Edit2 className="w-4 h-4 text-blue-400" />
-                <h3 className="font-bold text-sm">Edit User: {editingUser.displayName}</h3>
-              </div>
-              <button
-                onClick={() => setEditingUser(null)}
-                className="p-1 hover:bg-white/10 rounded-lg transition cursor-pointer"
-              >
-                <X className="w-4 h-4 text-slate-400 hover:text-white" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Display Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={editDisplayName}
-                  onChange={(e) => setEditDisplayName(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Email Address</label>
-                <input
-                  type="email"
-                  value={editEmail}
-                  onChange={(e) => setEditEmail(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Role</label>
-                  <select
-                    value={editRole}
-                    onChange={(e) => setEditRole(e.target.value as any)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:bg-white focus:outline-blue-600 transition cursor-pointer"
-                  >
-                    <option value="player">Player</option>
-                    <option value="host">Host</option>
-                    <option value="admin">Administrator</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Balance ($)</label>
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={editBalance}
-                    onChange={(e) => setEditBalance(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingUser(null)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={actionLoading}
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <span>{actionLoading ? 'Saving...' : 'Save Changes'}</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <Dialog
+        isOpen={Boolean(editingUser)}
+        onClose={() => setEditingUser(null)}
+        size="md"
+        title={editingUser ? `Edit User: ${editingUser.displayName}` : 'Edit User'}
+        headerIcon={<Edit2 className="w-4 h-4" />}
+      >
+        <form onSubmit={handleSaveEdit}>
+          <DialogBody>
+            <Input
+              type="text"
+              required
+              label="Display Name"
+              value={editDisplayName}
+              onChange={(e) => setEditDisplayName(e.target.value)}
+            />
+            <Input
+              type="email"
+              label="Email Address"
+              value={editEmail}
+              onChange={(e) => setEditEmail(e.target.value)}
+            />
+            <Select
+              label="Role"
+              hint="To update wallet funds with an audit ledger entry, use the Adjust Balance action in the table."
+              value={editRole}
+              onChange={(e) => setEditRole(e.target.value as any)}
+            >
+              <option value="player">Player</option>
+              <option value="host">Host</option>
+              <option value="admin">Administrator</option>
+            </Select>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setEditingUser(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              loading={actionLoading}
+              disabled={actionLoading}
+            >
+              {actionLoading ? 'Saving...' : 'Save Changes'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </Dialog>
 
       {/* MODAL 3: ADJUST BALANCE MODAL */}
-      {balanceUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-sm w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-emerald-400" />
-                <h3 className="font-bold text-sm">Adjust Balance: {balanceUser.displayName}</h3>
-              </div>
-              <button
-                onClick={() => setBalanceUser(null)}
-                className="p-1 hover:bg-white/10 rounded-lg transition cursor-pointer"
-              >
-                <X className="w-4 h-4 text-slate-400 hover:text-white" />
-              </button>
-            </div>
-
-            <form onSubmit={handleAdjustBalance} className="p-5 space-y-4">
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between">
-                <span className="text-xs text-slate-500 font-bold">Current Balance:</span>
-                <span className="font-mono font-bold text-sm text-slate-800">
-                  ${(balanceUser.balance || 0).toFixed(2)}
+      <Dialog
+        isOpen={Boolean(balanceUser)}
+        onClose={() => setBalanceUser(null)}
+        size="sm"
+        title={balanceUser ? `Adjust Balance: ${balanceUser.displayName}` : 'Adjust Balance'}
+        headerIcon={<CreditCard className="w-4 h-4" />}
+      >
+        {balanceUser && (
+          <form onSubmit={handleAdjustBalance}>
+            <DialogBody className="text-xs">
+              <Card padding="sm" className="bg-[#fafafa] flex items-center justify-between">
+                <span className="text-[#737370] font-medium">Current Balance:</span>
+                <span className="font-mono tabular-nums font-bold text-sm text-[#171717]">
+                  {(balanceUser.balance || 0).toFixed(2)} ETB
                 </span>
-              </div>
+              </Card>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Adjustment Type</label>
+              <div className="space-y-1.5">
+                <span className="block font-display text-xs font-semibold text-[#171717]">
+                  Adjustment Type
+                </span>
                 <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
+                  <Button
+                    variant={adjustType === 'add' ? 'success' : 'outline'}
+                    size="sm"
                     onClick={() => setAdjustType('add')}
-                    className={`py-2 px-3 rounded-xl font-bold text-xs border transition cursor-pointer ${
-                      adjustType === 'add'
-                        ? 'bg-emerald-50 border-emerald-500 text-emerald-800 font-black'
-                        : 'bg-slate-50 border-slate-200 text-slate-600'
-                    }`}
                   >
                     + Add / Credit
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
+                    variant={adjustType === 'deduct' ? 'danger' : 'outline'}
+                    size="sm"
                     onClick={() => setAdjustType('deduct')}
-                    className={`py-2 px-3 rounded-xl font-bold text-xs border transition cursor-pointer ${
-                      adjustType === 'deduct'
-                        ? 'bg-rose-50 border-rose-500 text-rose-800 font-black'
-                        : 'bg-slate-50 border-slate-200 text-slate-600'
-                    }`}
                   >
                     - Deduct / Debit
-                  </button>
+                  </Button>
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Amount ($) *</label>
-                <input
-                  type="number"
-                  step="any"
-                  min="0.01"
-                  required
-                  value={adjustAmount}
-                  onChange={(e) => setAdjustAmount(e.target.value)}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
+              <Input
+                type="number"
+                step="any"
+                min="0.01"
+                required
+                tabular
+                label="Amount (ETB)"
+                value={adjustAmount}
+                onChange={(e) => setAdjustAmount(e.target.value)}
+              />
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Reason / Note</label>
-                <input
-                  type="text"
-                  value={adjustReason}
-                  onChange={(e) => setAdjustReason(e.target.value)}
-                  placeholder="e.g. Tournament bonus, manual payout..."
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:bg-white focus:outline-blue-600 transition"
-                />
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setBalanceUser(null)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={actionLoading}
-                  className={`px-4 py-2 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 ${
-                    adjustType === 'add' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'
-                  }`}
-                >
-                  {actionLoading ? 'Updating...' : adjustType === 'add' ? 'Credit Funds' : 'Deduct Funds'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+              <Input
+                type="text"
+                label="Reason / Note"
+                value={adjustReason}
+                onChange={(e) => setAdjustReason(e.target.value)}
+                placeholder="e.g. Tournament bonus, manual payout..."
+              />
+            </DialogBody>
+            <DialogFooter>
+              <Button variant="outline" size="sm" onClick={() => setBalanceUser(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant={adjustType === 'add' ? 'success' : 'danger'}
+                size="sm"
+                loading={actionLoading}
+                disabled={actionLoading}
+              >
+                {actionLoading
+                  ? 'Updating...'
+                  : adjustType === 'add'
+                  ? 'Credit Funds'
+                  : 'Deduct Funds'}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </Dialog>
 
       {/* MODAL 4: DELETE CONFIRMATION MODAL */}
-      {deletingUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-sm w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 bg-rose-900 text-white flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-rose-300" />
-                <h3 className="font-bold text-sm">Delete User Account</h3>
-              </div>
-              <button
-                onClick={() => setDeletingUser(null)}
-                className="p-1 hover:bg-white/10 rounded-lg transition cursor-pointer"
-              >
-                <X className="w-4 h-4 text-slate-400 hover:text-white" />
-              </button>
+      <Dialog
+        isOpen={Boolean(deletingUser)}
+        onClose={() => setDeletingUser(null)}
+        size="sm"
+        title="Delete User Account"
+        headerIcon={<Trash2 className="w-4 h-4 text-[#dc2626]" />}
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setDeletingUser(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={actionLoading}
+              disabled={actionLoading}
+              onClick={handleDeleteUser}
+            >
+              {actionLoading ? 'Deleting...' : 'Confirm Delete'}
+            </Button>
+          </>
+        }
+      >
+        {deletingUser && (
+          <DialogBody className="text-xs">
+            <p className="text-[#525250]">
+              Are you sure you want to permanently delete{' '}
+              <strong className="text-[#171717]">{deletingUser.displayName}</strong> (@
+              {deletingUser.username})?
+            </p>
+            <div className="p-3 bg-[#fef2f2] border border-[#fecaca] rounded-xl text-[#991b1b] text-xs leading-relaxed">
+              This action cannot be undone. All user data, account credentials, and active sessions will be terminated immediately.
             </div>
+          </DialogBody>
+        )}
+      </Dialog>
 
-            <div className="p-5 space-y-4">
-              <p className="text-xs text-slate-600">
-                Are you sure you want to permanently delete{' '}
-                <span className="font-bold text-slate-900">{deletingUser.displayName}</span> (@{deletingUser.username})?
-              </p>
-              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] leading-relaxed">
-                This action cannot be undone. All user data, account credentials, and active sessions will be terminated immediately.
-              </div>
+      {/* MODAL 5: RESET GAMEPLAY STATS CONFIRMATION */}
+      <Dialog
+        isOpen={Boolean(resetStatsUser)}
+        onClose={() => setResetStatsUser(null)}
+        size="sm"
+        title="Reset Gameplay Stats"
+        headerIcon={<RotateCcw className="w-4 h-4 text-[#b45309]" />}
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setResetStatsUser(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="warning"
+              size="sm"
+              loading={actionLoading}
+              disabled={actionLoading}
+              onClick={handleConfirmResetStats}
+            >
+              {actionLoading ? 'Resetting...' : 'Confirm Reset'}
+            </Button>
+          </>
+        }
+      >
+        {resetStatsUser && (
+          <DialogBody className="text-xs">
+            <p className="text-[#525250] leading-relaxed">
+              Reset tournament gameplay statistics (games played, wins, cards played) for{' '}
+              <strong className="text-[#171717]">{resetStatsUser.displayName}</strong>? Wallet balance and ledger history remain untouched.
+            </p>
+          </DialogBody>
+        )}
+      </Dialog>
 
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setDeletingUser(null)}
-                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDeleteUser}
-                  disabled={actionLoading}
-                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50"
-                >
-                  {actionLoading ? 'Deleting...' : 'Confirm Delete'}
-                </button>
+      {/* MODAL 6: ONE-TIME PASSWORD RESET CODE */}
+      <Dialog
+        isOpen={Boolean(resetCodeModal)}
+        onClose={() => setResetCodeModal(null)}
+        size="md"
+        title="One-Time Password Reset Code"
+        headerIcon={<KeyRound className="w-4 h-4" />}
+        footer={
+          <Button variant="primary" size="sm" onClick={() => setResetCodeModal(null)}>
+            Done
+          </Button>
+        }
+      >
+        {resetCodeModal && (
+          <DialogBody className="text-xs">
+            <p className="text-[#525250] leading-relaxed">
+              Share this single-use reset code securely with{' '}
+              <strong className="text-[#171717]">{resetCodeModal.displayName}</strong> (@
+              {resetCodeModal.username}). All existing login sessions for this user have been revoked.
+            </p>
+
+            <Card padding="sm" className="bg-[#fafafa] space-y-2">
+              <div className="text-[11px] font-display font-semibold text-[#737370]">
+                Reset Code
               </div>
-            </div>
-          </div>
-        </div>
-      )}
+              <div className="flex items-center justify-between gap-2">
+                <code className="font-mono text-sm font-bold text-[#8a6e0b] break-all select-all">
+                  {resetCodeModal.resetToken}
+                </code>
+                <Button
+                  variant={copiedResetCode ? 'success' : 'outline'}
+                  size="xs"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(resetCodeModal.resetToken);
+                      setCopiedResetCode(true);
+                      setTimeout(() => setCopiedResetCode(false), 2000);
+                    } catch {}
+                  }}
+                  leftIcon={
+                    copiedResetCode ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )
+                  }
+                >
+                  {copiedResetCode ? 'Copied' : 'Copy'}
+                </Button>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-[#737370]">
+                Expires: {new Date(resetCodeModal.expiresAt).toLocaleString()}
+              </div>
+            </Card>
+          </DialogBody>
+        )}
+      </Dialog>
     </div>
   );
 }

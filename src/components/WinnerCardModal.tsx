@@ -1,8 +1,9 @@
 import React from 'react';
-import { X, Trophy, CheckCircle2, Star, Award } from 'lucide-react';
+import { Trophy, Star } from 'lucide-react';
 import { Winner } from '../types/bingo';
 import { COLUMN_COLORS, getDisplayCardNumber } from '../utils/bingoRules';
 import { useLanguage } from '../context/LanguageContext';
+import { Badge, Button, Dialog, DialogBody } from './ui';
 
 interface WinnerCardModalProps {
   winner: Winner | null;
@@ -21,119 +22,119 @@ export const WinnerCardModal: React.FC<WinnerCardModalProps> = ({ winner, onClos
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="fixed inset-0" onClick={onClose} />
-
-      <div className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden z-10 animate-in zoom-in-95 duration-200">
-        {/* Header */}
-        <div className="p-4 bg-gradient-to-r from-amber-500 via-amber-600 to-indigo-600 text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center text-white">
-              <Trophy className="w-5 h-5 fill-current" />
-            </div>
-            <div>
-              <h3 className="font-extrabold text-sm sm:text-base">
-                {language === 'am' ? 'አሸናፊ ካርድ: ' : 'Winning Card: '}#{getDisplayCardNumber(winner.cardId)}
-              </h3>
-              <p className="text-xs text-amber-100">
-                {winner.displayName} · {winner.winningPattern}
-              </p>
-            </div>
+    <Dialog
+      isOpen={Boolean(winner)}
+      onClose={onClose}
+      size="md"
+      title={`${language === 'am' ? 'አሸናፊ ካርድ' : 'Winning Card'}: #${getDisplayCardNumber(winner.cardId)}`}
+      subtitle={`${winner.displayName} · ${winner.winningPattern}`}
+      headerIcon={<Trophy className="w-5 h-5" />}
+      footer={
+        <Button variant="neutral" size="sm" onClick={onClose}>
+          {t.close}
+        </Button>
+      }
+    >
+      <DialogBody className="space-y-4">
+        <div className="flex items-center justify-between gap-3 p-3.5 bg-[#eff6ff] rounded-xl border border-[#bfdbfe] text-xs">
+          <div>
+            <span className="font-display font-semibold text-[#172554] block">
+              {language === 'am' ? 'የተሸለመው ሽልማት' : 'Prize Awarded'}
+            </span>
+            <span className="font-mono tabular-nums text-lg font-extrabold text-[#16A34A]">
+              {winner.prizeAmount.toFixed(2)} ETB
+            </span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/20 hover:bg-white/30 text-white flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Card Body */}
-        <div className="p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between p-3 bg-amber-50 rounded-2xl border border-amber-200 text-xs text-amber-900">
-            <div>
-              <span className="font-bold block">{language === 'am' ? 'የተሸለመው ሽልማት' : 'Prize Awarded'}</span>
-              <span className="font-mono text-base font-black text-amber-700">
-                ${winner.prizeAmount.toFixed(2)}
-              </span>
-            </div>
-            <div className="text-right">
-              <span className="font-semibold block">{winner.prizeCategory}</span>
-              <span className="text-[10px] text-slate-500">
-                {new Date(winner.confirmedAt).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  second: '2-digit',
-                })}
-              </span>
-            </div>
-          </div>
-
-          {/* 5x5 Matrix Inspection */}
-          {winner.cardMatrix ? (
-            <div className="bg-slate-900 p-3 rounded-2xl border border-slate-800">
-              <div className="grid grid-cols-5 gap-1.5 mb-1.5 text-center">
-                {columns.map((col) => (
-                  <div
-                    key={col}
-                    className={`py-1 rounded font-black text-white ${COLUMN_COLORS[col].bg} text-xs shadow-2xs`}
-                  >
-                    {col}
-                  </div>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-5 gap-1.5">
-                {winner.cardMatrix.map((row, r) =>
-                  row.map((val, c) => {
-                    const isCenter = (r === 2 && c === 2) || val === 'FREE';
-                    const isWinningCell = winningCoordSet.has(`${r}-${c}`);
-                    const isCalled = typeof val === 'number' && calledSet.has(val);
-
-                    if (isCenter) {
-                      return (
-                        <div
-                          key={`${r}-${c}`}
-                          className="aspect-square rounded-lg flex flex-col items-center justify-center font-black bg-gradient-to-tr from-amber-400 to-amber-500 text-slate-950 ring-2 ring-amber-300 shadow-xs"
-                        >
-                          <Star className="w-3 h-3 fill-current" />
-                          <span className="text-[8px] font-black leading-none">{language === 'am' ? 'ነጻ' : 'FREE'}</span>
-                        </div>
-                      );
-                    }
-
-                    return (
-                      <div
-                        key={`${r}-${c}`}
-                        className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-bold transition-all select-none ${
-                          isWinningCell
-                            ? 'bg-gradient-to-tr from-emerald-500 to-teal-500 text-white font-black ring-2 ring-emerald-300 shadow-xs scale-102'
-                            : isCalled
-                            ? 'bg-blue-600/80 text-white font-bold'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        <span>{val}</span>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="text-center py-6 text-xs text-slate-400">
-              {language === 'am' ? 'የካርዱ ማትሪክስ ዝርዝር ለዚህ ያለፈ ጨዋታ አልተመዘገበም' : 'Card matrix details not recorded for historical game.'}
-            </div>
-          )}
-
-          <div className="text-center">
-            <span className="text-[11px] text-slate-400 font-medium">
-              {language === 'am' ? 'አረንጓዴ ቀለም የተረጋገጡትን የአሸናፊ ቅርጽ መጋጠሚያዎች ያሳያል' : 'Green highlight indicates verified winning pattern coordinates'}
+          <div className="text-right space-y-1">
+            <Badge variant="secondary" size="sm">
+              {winner.prizeCategory}
+            </Badge>
+            <span className="block font-mono tabular-nums text-[10px] text-[#64748B]">
+              {new Date(winner.confirmedAt).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              })}
             </span>
           </div>
         </div>
-      </div>
-    </div>
+
+        {/* 5x5 Matrix Inspection */}
+        {winner.cardMatrix ? (
+          <div className="bg-[#172554] p-3 rounded-xl border border-[#1e3a8a]">
+            <div className="grid grid-cols-5 gap-1.5 mb-1.5 text-center">
+              {columns.map((col) => (
+                <div
+                  key={col}
+                  className={`py-1 rounded-md font-display font-bold text-white ${COLUMN_COLORS[col].bg} text-xs`}
+                >
+                  {col}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-5 gap-1.5">
+              {winner.cardMatrix.map((row, r) =>
+                row.map((val, c) => {
+                  const isCenter = (r === 2 && c === 2) || val === 'FREE';
+                  const isWinningCell = winningCoordSet.has(`${r}-${c}`);
+                  const isCalled = typeof val === 'number' && calledSet.has(val);
+
+                  if (isCenter) {
+                    return (
+                      <div
+                        key={`${r}-${c}`}
+                        className={`aspect-square rounded-lg flex flex-col items-center justify-center font-display font-bold ${
+                          isWinningCell
+                            ? 'bg-[#16A34A] text-white ring-2 ring-[#BBF7D0]'
+                            : 'bg-[#7C3AED] text-white ring-1 ring-[#ddd6fe]'
+                        }`}
+                      >
+                        <Star className="w-3.5 h-3.5 fill-current" />
+                        <span className="text-[8px] font-bold leading-none mt-0.5">
+                          {t.freeSpace}
+                        </span>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={`${r}-${c}`}
+                      className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-mono tabular-nums font-bold select-none ${
+                        isWinningCell
+                          ? 'bg-[#16A34A] text-white font-black ring-2 ring-[#BBF7D0]'
+                          : isCalled
+                          ? 'bg-[#14B8A6] text-white font-bold'
+                          : 'bg-[#0f172a]/55 text-slate-300/75'
+                      }`}
+                    >
+                      <span>{val}</span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="text-center py-6 text-xs text-[#64748B]">
+            {language === 'am'
+              ? 'የካርዱ ማትሪክስ ዝርዝር ለዚህ ያለፈ ጨዋታ አልተመዘገበም'
+              : 'Card matrix details not recorded for historical game.'}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] text-[#475569] font-medium">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#16A34A] inline-block" />
+            {language === 'am' ? 'የአሸናፊ ቅርጽ መጋጠሚያዎች' : 'Verified winning pattern'}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-xs bg-[#14B8A6] inline-block" />
+            {language === 'am' ? 'የተጠሩ ቁጥሮች' : 'Called numbers'}
+          </span>
+        </div>
+      </DialogBody>
+    </Dialog>
   );
 };

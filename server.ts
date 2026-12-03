@@ -1,13 +1,59 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ override: true });
 import express from 'express';
 import type { Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
-import { loadWalletState, getWalletStoragePayload, initWalletForUser } from './src/server/wallet/store.ts';
-import { WalletLedgerService } from './src/server/wallet/ledger.ts';
-import { paymentProviderRegistry } from './src/server/wallet/providers/registry.ts';
+import {
+  initDatabase,
+  db as sqliteDb,
+  minorToEtb,
+  hashPassword,
+  verifyPassword,
+  createDatabaseBackup,
+  verifyDatabaseIntegrity,
+  listDatabaseBackups,
+  getDatabaseMetadata,
+  resolveDatabasePath,
+} from './src/server/db/sqlite';
+import {
+  authenticateRequest,
+  requireHostOrAdminAuth,
+} from './src/server/auth/middleware';
+import {
+  getUserByIdentifier,
+  getUserById,
+  issueAuthToken,
+  revokeSessionByJti,
+  revokeAllUserSessions,
+  recordFailedLoginAttempt,
+  resetFailedLoginAttempts,
+  updateUserPasswordAndRevokeSessions,
+  createPasswordResetToken,
+  consumePasswordResetToken,
+  issueSseTicket,
+  verifySseTicket,
+} from './src/server/auth/authService';
+import {
+  adminWalletService,
+  AdminWalletError,
+  validateWithdrawalDestination,
+} from './src/server/wallet/adminWalletService';
+import { recordPaymentAuditEvent } from './src/server/wallet/paymentAuditService';
+import {
+  listAdminNotifications,
+  listPlayerNotifications,
+  markAdminNotificationRead,
+  markAllAdminNotificationsRead,
+  markAllPlayerNotificationsRead,
+  markPlayerNotificationRead,
+  safeEmitFinancialNotification,
+  setNotificationBroadcaster,
+} from './src/server/wallet/notificationService';
+import type { DepositProvider, FinancialNotification, FinancialReportPeriod } from './src/types/wallet';
 export type BingoColumn = 'B' | 'I' | 'N' | 'G' | 'O';
 
 export interface BingoBall {
@@ -541,13 +587,153 @@ const HOST = hostIndex !== -1 && args[hostIndex + 1] ? args[hostIndex + 1] : '0.
 const isProd = process.env.NODE_ENV === 'production';
 const PORT = cliPort || (!isProd ? 3000 : (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000));
 
-// Preserve raw JSON body specifically for Verify.et webhook HMAC-SHA256 verification
-app.use('/api/webhooks/verify-et', express.raw({ type: 'application/json' }));
-app.use((req, res, next) => {
-  if (req.path === '/api/webhooks/verify-et') {
-    return next();
+app.set('trust proxy', 1);
+
+function isOriginAllowed(originHeader: string, req: Request): boolean {
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(originHeader);
+  } catch {
+    return false;
   }
-  return express.json()(req, res, next);
+
+  const allowedSet = new Set<string>();
+  const envOrigins = [
+    process.env.APP_URL,
+    ...(process.env.CORS_ALLOWED_ORIGINS || '').split(','),
+  ]
+    .map((s) => (s || '').trim())
+    .filter(Boolean);
+
+  for (const candidate of envOrigins) {
+    try {
+      allowedSet.add(new URL(candidate).origin);
+    } catch {
+      // Ignore malformed env origin
+    }
+  }
+
+  const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (reqHost) {
+    allowedSet.add(`https://${reqHost}`);
+    allowedSet.add(`http://${reqHost}`);
+  }
+
+  if (allowedSet.has(parsedOrigin.origin)) {
+    return true;
+  }
+
+  if (
+    !isProd &&
+    (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+// Security headers & origin-validated CORS (never sets X-Frame-Options because app runs inside AI Studio iFrame)
+app.use((req: Request, res: Response, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+  if (req.path.startsWith('/api/') && req.path !== '/api/game/stream' && req.path !== '/api/game/events') {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (origin) {
+    if (isOriginAllowed(origin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+    } else if (req.path.startsWith('/api/')) {
+      return res.status(403).json({ error: 'Cross-origin request blocked by CORS policy.' });
+    }
+  } else if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
+    return res.status(204).end();
+  }
+
+  return next();
+});
+
+app.use(express.json({ limit: '256kb' }));
+
+// In-memory sliding-window rate limiters for auth & sensitive API routes
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  message: string;
+}) {
+  const buckets = new Map<string, number[]>();
+  const timer = setInterval(() => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [key, stamps] of buckets.entries()) {
+      const active = stamps.filter((t) => t > cutoff);
+      if (active.length === 0) {
+        buckets.delete(key);
+      } else {
+        buckets.set(key, active);
+      }
+    }
+  }, Math.min(options.windowMs, 60_000));
+  timer.unref?.();
+
+  return (req: Request, res: Response, next: express.NextFunction) => {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const clientIp = forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${options.keyPrefix}:${clientIp}`;
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const active = (buckets.get(key) || []).filter((t) => t > cutoff);
+
+    if (active.length >= options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((active[0] + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: options.message,
+        retryAfterSeconds: retryAfterSec,
+      });
+    }
+
+    active.push(now);
+    buckets.set(key, active);
+    return next();
+  };
+}
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: 'auth',
+  message: 'Too many authentication attempts. Please wait a few minutes before retrying.',
+});
+
+const sensitiveApiRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 120,
+  keyPrefix: 'api-mut',
+  message: 'Too many requests in a short period. Please slow down and try again.',
+});
+
+app.use('/api/', (req: Request, res: Response, next) => {
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS' &&
+    req.path !== '/verify-et/webhook'
+  ) {
+    return sensitiveApiRateLimiter(req, res, next);
+  }
+  return next();
 });
 
 // Persistent State Storage File
@@ -851,6 +1037,27 @@ let systemSettings: SystemSettings = {
   maintenanceMode: false,
 };
 
+interface ReceivingAccountConfig {
+  id: string;
+  method: 'telebirr' | 'cbe';
+  accountNumber: string;
+  accountName: string;
+  isActive: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+interface PaymentMethodSettingsMap {
+  telebirr: { enabled: boolean; updatedAt?: number };
+  cbe: { enabled: boolean; updatedAt?: number };
+}
+
+let receivingAccounts: ReceivingAccountConfig[] = [];
+let paymentMethodSettings: PaymentMethodSettingsMap = {
+  telebirr: { enabled: true },
+  cbe: { enabled: true },
+};
+
 function logAuditEvent(
   actorId: string,
   actorName: string,
@@ -884,6 +1091,25 @@ let postCountdownDelayTimer: NodeJS.Timeout | null = null;
 let autoCallTimer: NodeJS.Timeout | null = null;
 let claimWindowTimer: NodeJS.Timeout | null = null;
 let completionTimer: NodeJS.Timeout | null = null;
+
+interface SettlementAccountSnapshot {
+  id: string;
+  accountNumber: string;
+  accountName: string;
+}
+
+interface PendingVerificationMeta {
+  requestId: string;
+  userId: string;
+  method: VerifyEtMethod;
+  referenceKey?: string;
+  depositAmount: number;
+  settlementAccountSnapshot: SettlementAccountSnapshot;
+  createdAt: number;
+}
+
+const inFlightVerifications = new Set<string>();
+const pendingVerificationMeta = new Map<string, PendingVerificationMeta>();
 
 // Load persisted DB if available
 function loadPersistedState() {
@@ -941,18 +1167,55 @@ function loadPersistedState() {
           users.set(u.id, u);
         });
       }
-      // Load and migrate wallets for all players and users
-      loadWalletState(data, Array.from(users.values()));
-    } else {
-      // Initialize wallets for initial seeded users if fresh DB
-      loadWalletState({}, Array.from(users.values()));
+      if (Array.isArray(data.receivingAccounts)) {
+        receivingAccounts = data.receivingAccounts
+          .filter(
+            (acc: unknown): acc is ReceivingAccountConfig =>
+              Boolean(
+                acc &&
+                  typeof acc === 'object' &&
+                  (acc as ReceivingAccountConfig).id &&
+                  (acc as ReceivingAccountConfig).accountNumber
+              )
+          )
+          .map((acc) => ({
+            ...acc,
+            accountName: acc.accountName || '',
+          }));
+      }
+      if (data.paymentMethodSettings && typeof data.paymentMethodSettings === 'object') {
+        const pm = data.paymentMethodSettings as Partial<PaymentMethodSettingsMap>;
+        paymentMethodSettings = {
+          telebirr: {
+            enabled: pm.telebirr?.enabled !== undefined ? Boolean(pm.telebirr.enabled) : true,
+            updatedAt: pm.telebirr?.updatedAt,
+          },
+          cbe: {
+            enabled: pm.cbe?.enabled !== undefined ? Boolean(pm.cbe.enabled) : true,
+            updatedAt: pm.cbe?.updatedAt,
+          },
+        };
+      }
+      if (Array.isArray(data.pendingVerificationMeta)) {
+        const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+        pendingVerificationMeta.clear();
+        for (const item of data.pendingVerificationMeta) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof item.requestId === 'string' &&
+            typeof item.createdAt === 'number' &&
+            item.createdAt >= cutoff &&
+            item.settlementAccountSnapshot?.accountNumber
+          ) {
+            pendingVerificationMeta.set(item.requestId, item as PendingVerificationMeta);
+          }
+        }
+      }
+      if (Array.isArray(data.auditLogs) && data.auditLogs.length > 0) {
+        auditLogs.splice(0, auditLogs.length, ...data.auditLogs.slice(0, 500));
+      }
     }
-
-    // Ensure all user records have their available balances synchronized
-    users.forEach((u) => {
-      const w = WalletLedgerService.getWallet(u.id);
-      u.balance = w.availableBalance;
-    });
   } catch (err) {
     console.warn('Could not load persisted db:', err);
   }
@@ -966,7 +1229,10 @@ function saveStateToDisk() {
       registrations: Array.from(registrationsMap.values()),
       users: Array.from(users.values()),
       isBingoSuspended,
-      ...getWalletStoragePayload(),
+      receivingAccounts,
+      paymentMethodSettings,
+      pendingVerificationMeta: Array.from(pendingVerificationMeta.values()),
+      auditLogs: auditLogs.slice(0, 200),
     };
     fs.writeFileSync(DB_FILE, JSON.stringify(payload));
   } catch {
@@ -976,10 +1242,116 @@ function saveStateToDisk() {
 
 loadPersistedState();
 
+function syncUserBalanceFromDb(userId: string): User | null {
+  try {
+    const row = sqliteDb
+      .prepare('SELECT id, username, display_name, email, role, balance_minor, phone_number, account_status, games_played, bingos_won, cards_played FROM users WHERE id = ?')
+      .get(userId) as any;
+    if (!row) return users.get(userId) || null;
+    const existing = users.get(userId);
+    const updated: User = existing
+      ? {
+          ...existing,
+          balance: minorToEtb(row.balance_minor),
+          phoneNumber: row.phone_number || existing.phoneNumber,
+          accountStatus: (row.account_status || 'active') as 'active' | 'suspended' | 'frozen',
+        }
+      : {
+          id: row.id,
+          username: row.username,
+          displayName: row.display_name,
+          email: row.email,
+          phoneNumber: row.phone_number || undefined,
+          accountStatus: (row.account_status || 'active') as 'active' | 'suspended' | 'frozen',
+          role: row.role,
+          balance: minorToEtb(row.balance_minor),
+          stats: {
+            gamesPlayed: Number(row.games_played || 0),
+            bingosWon: Number(row.bingos_won || 0),
+            cardsPlayed: Number(row.cards_played || 0),
+          },
+        };
+    users.set(userId, updated);
+    return updated;
+  } catch {
+    return users.get(userId) || null;
+  }
+}
+
+function syncReceivingAccountToSqlite(acc: ReceivingAccountConfig, isAuthorized: boolean = true) {
+  try {
+    adminWalletService.upsertReceivingAccount({
+      id: acc.id,
+      provider: acc.method === 'cbe' ? 'CBE' : 'TELEBIRR',
+      accountNumber: acc.accountNumber,
+      accountHolderName: acc.accountName,
+      isActive: acc.isActive,
+      isAuthorized,
+      createdAt: acc.createdAt,
+      updatedAt: acc.updatedAt ?? Date.now(),
+    });
+  } catch (err) {
+    console.warn('[Wallet] Failed syncing receiving account to SQLite:', err);
+  }
+}
+
+function initAuthoritativeWalletStore() {
+  initDatabase();
+  for (const [id, u] of Array.from(users.entries())) {
+    const dbRow = adminWalletService.syncUserRecord(u);
+    if (dbRow.id !== id) {
+      users.delete(id);
+      continue;
+    }
+    u.balance = minorToEtb(dbRow.balance_minor);
+    u.phoneNumber = dbRow.phone_number || u.phoneNumber;
+    u.accountStatus = (dbRow.account_status || 'active') as 'active' | 'suspended' | 'frozen';
+  }
+  const allDbUsers = sqliteDb.prepare('SELECT id FROM users').all() as Array<{ id: string }>;
+  for (const row of allDbUsers) {
+    syncUserBalanceFromDb(row.id);
+  }
+  // Sync receiving accounts bidirectionally
+  for (const acc of receivingAccounts) {
+    syncReceivingAccountToSqlite(acc, true);
+  }
+  const dbAccounts = adminWalletService.listReceivingAccounts();
+  for (const dbAcc of dbAccounts) {
+    const method: VerifyEtMethod = dbAcc.provider === 'CBE' ? 'cbe' : 'telebirr';
+    const existing = receivingAccounts.find((a) => a.id === dbAcc.id);
+    if (!existing) {
+      receivingAccounts.push({
+        id: dbAcc.id,
+        method,
+        accountNumber: dbAcc.accountNumber,
+        accountName: dbAcc.accountHolderName,
+        isActive: dbAcc.isActive && dbAcc.isAuthorized,
+        createdAt: dbAcc.createdAt,
+        updatedAt: dbAcc.updatedAt,
+      });
+    }
+  }
+  const persistedSettings = adminWalletService.getPaymentSettings();
+  paymentMethodSettings = {
+    telebirr: {
+      enabled: persistedSettings.telebirrEnabled,
+      updatedAt: persistedSettings.updatedAt,
+    },
+    cbe: {
+      enabled: persistedSettings.cbeEnabled,
+      updatedAt: persistedSettings.updatedAt,
+    },
+  };
+}
+
+initAuthoritativeWalletStore();
+
 // SSE (Server-Sent Events) clients
 interface SSEClient {
   id: string;
   res: Response;
+  userId?: string;
+  role?: 'player' | 'host' | 'admin';
 }
 let sseClients: SSEClient[] = [];
 
@@ -995,6 +1367,28 @@ function broadcastEvent(eventType: string, data: unknown) {
   });
   saveStateToDisk();
 }
+
+// Scoped financial notification push over SSE (never leaks private player notifications or admin alerts)
+setNotificationBroadcaster((notification: FinancialNotification) => {
+  const eventType =
+    notification.audience === 'admin' ? 'ADMIN_FINANCIAL_ALERT' : 'FINANCIAL_NOTIFICATION';
+  const payload = `event: ${eventType}\ndata: ${JSON.stringify(notification)}\n\n`;
+  sseClients = sseClients.filter((client) => {
+    try {
+      if (notification.audience === 'admin') {
+        if (client.role !== 'admin') return true;
+      } else {
+        if (!notification.recipientUserId || client.userId !== notification.recipientUserId) {
+          return true;
+        }
+      }
+      client.res.write(payload);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+});
 
 // 15-second heartbeat ping to prevent connection drops across proxies / load balancers
 setInterval(() => {
@@ -1202,61 +1596,28 @@ function updateRegisteredPlayersCount() {
   currentGame.registeredPlayersCount = uniqueUsers.size;
 }
 
-// Check host or admin authorization helper
-function verifyHostAuthorization(req: Request): { authorized: boolean; caller?: User; error?: string } {
-  const hostId = (req.headers['x-user-id'] as string) || req.body?.userId;
-  if (!hostId) {
-    return { authorized: false, error: 'Authentication required. Please log in.' };
-  }
-  let caller = users.get(hostId);
-  if (!caller) {
-    for (const u of users.values()) {
-      if (u.username === hostId || u.id === hostId) {
-        caller = u;
-        break;
-      }
-    }
-  }
-  if (!caller && (hostId.includes('admin') || hostId.includes('host'))) {
-    caller = hostId.includes('admin') ? users.get('usr-admin-1') : users.get('usr-host-1');
-  }
-  if (!caller) {
-    return { authorized: false, error: `User account '${hostId}' not found. Please log in.` };
-  }
-  if (caller.role !== 'host' && caller.role !== 'admin') {
-    return {
-      authorized: false,
-      caller,
-      error: `Access denied. Account '${caller.displayName}' has player role. Only authorized hosts or administrators can perform this action.`,
-    };
-  }
-  return { authorized: true, caller };
-}
-
-// Strict Financial & Payment Admin authorization helper (admin role ONLY, no host access or substring fallback)
-function verifyFinancialAdminAuthorization(req: Request): {
+// Check host or admin authorization helper (cryptographically verified Bearer token + active DB session)
+function verifyHostAuthorization(req: Request): {
   authorized: boolean;
-  statusCode: number;
+  status?: number;
   caller?: User;
+  jti?: string;
   error?: string;
 } {
-  const callerId = ((req.headers['x-user-id'] as string) || req.body?.userId || '').trim();
-  if (!callerId) {
-    return { authorized: false, statusCode: 401, error: 'Authentication required. Please log in.' };
-  }
-  const caller = users.get(callerId);
-  if (!caller) {
-    return { authorized: false, statusCode: 401, error: `Authenticated account '${callerId}' not found.` };
-  }
-  if (caller.role !== 'admin') {
+  const result = requireHostOrAdminAuth(req);
+  if (!result.authorized || !result.caller) {
     return {
       authorized: false,
-      statusCode: 403,
-      caller,
-      error: `Access denied. Role '${caller.role}' cannot access Wallet & Payments administration. Administrator role is required.`,
+      status: result.statusCode || 401,
+      error: result.error,
     };
   }
-  return { authorized: true, statusCode: 200, caller };
+  const syncedCaller = syncUserBalanceFromDb(result.caller.id) || (result.caller as User);
+  return {
+    authorized: true,
+    caller: syncedCaller,
+    jti: result.jti,
+  };
 }
 
 // --- API Endpoints ---
@@ -1271,8 +1632,17 @@ app.get('/api/game/current', (_req: Request, res: Response) => {
   res.json(currentGame);
 });
 
-// SSE Stream for Real-time Game Synchronization
+// SSE Stream for Real-time Game Synchronization (uses signed short-lived SSE ticket for scoped alerts)
 const handleSSEStream = (req: Request, res: Response) => {
+  const rawTicket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  const verifiedTicket = rawTicket ? verifySseTicket(rawTicket) : null;
+  if (rawTicket && !verifiedTicket) {
+    return res.status(401).json({ error: 'Invalid or expired SSE authentication ticket.' });
+  }
+  if (typeof req.query.userId === 'string' && !verifiedTicket) {
+    return res.status(401).json({ error: 'Signed SSE ticket required for user-scoped stream.' });
+  }
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1280,7 +1650,12 @@ const handleSSEStream = (req: Request, res: Response) => {
   res.flushHeaders?.();
 
   const clientId = `client-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-  const client: SSEClient = { id: clientId, res };
+  const client: SSEClient = {
+    id: clientId,
+    res,
+    userId: verifiedTicket?.userId,
+    role: verifiedTicket?.role,
+  };
   sseClients.push(client);
 
   res.write(`event: INIT\ndata: ${JSON.stringify(currentGame)}\n\n`);
@@ -1297,20 +1672,20 @@ app.get('/api/game/events', handleSSEStream);
 // PART 1: USER ACCOUNT ISOLATION AND CARD PERSISTENCE
 // Get cards strictly for the authenticated user, scoped to current game
 app.get('/api/game/cards', (req: Request, res: Response) => {
-  const userId = req.headers['x-user-id'] as string || req.query.userId as string;
-  if (!userId) {
-    return res.status(401).json({ error: 'User ID is required to access cards.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required to access cards.' });
   }
+  const userId = session.user.id;
 
   const todayStr = getLocalDateString();
   const includeHistory = req.query.includeHistory === 'true';
 
-  // Filter cards strictly owned by this user
+  // Filter cards strictly owned by this authenticated user
   const userCards = Array.from(cardsMap.values())
     .filter((card) => {
       if (card.userId !== userId) return false;
       if (includeHistory) return true;
-      // By default for main screen: show only today's non-archived cards
       return card.cardDateString === todayStr && !card.isArchived;
     })
     .map((card) => {
@@ -1330,12 +1705,19 @@ app.get('/api/game/cards', (req: Request, res: Response) => {
   res.json(userCards);
 });
 
-// Single Card Inspection Endpoint (Transparent inspection of full 5x5 card matrix)
+// Single Card Inspection Endpoint (owner, host, or admin only)
 app.get('/api/game/cards/:id', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required to inspect cards.' });
+  }
   const cardId = req.params.id;
   const card = cardsMap.get(cardId);
   if (!card) {
     return res.status(404).json({ error: 'Card not found.' });
+  }
+  if (card.userId !== session.user.id && session.user.role !== 'host' && session.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Unauthorized. You cannot inspect another player’s card.' });
   }
   const regKey = getRegKey(currentGame.id, card.id);
   const isReg = registrationsMap.has(regKey);
@@ -1352,11 +1734,12 @@ app.get('/api/game/cards/:id', (req: Request, res: Response) => {
 
 // PART 3 (Delete Card): Small X Button Deletion with Owner Auth & Registration Guard
 app.delete('/api/game/cards/:id', (req: Request, res: Response) => {
-  const cardId = req.params.id;
-  const userId = (req.headers['x-user-id'] as string) || (req.query.userId as string) || req.body?.userId;
-  if (!userId) {
-    return res.status(401).json({ error: 'User authentication required to delete a card.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'User authentication required to delete a card.' });
   }
+  const userId = session.user.id;
+  const cardId = req.params.id;
 
   const card = cardsMap.get(cardId);
   if (!card) {
@@ -1375,9 +1758,7 @@ app.delete('/api/game/cards/:id', (req: Request, res: Response) => {
     });
   }
 
-  // Remove registration if registered for current game
   registrationsMap.delete(regKey);
-  // Remove card from active cards map
   cardsMap.delete(cardId);
 
   updateRegisteredPlayersCount();
@@ -1390,10 +1771,17 @@ app.delete('/api/game/cards/:id', (req: Request, res: Response) => {
 });
 
 app.post('/api/game/cards/delete', (req: Request, res: Response) => {
-  const { cardId, userId } = req.body;
-  const effectiveUserId = userId || (req.headers['x-user-id'] as string);
-  if (!cardId || !effectiveUserId) {
-    return res.status(400).json({ error: 'Card ID and User ID are required.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const { cardId, userId: requestedUserId } = req.body || {};
+  if (requestedUserId && String(requestedUserId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const effectiveUserId = session.user.id;
+  if (!cardId) {
+    return res.status(400).json({ error: 'Card ID is required.' });
   }
 
   const card = cardsMap.get(cardId);
@@ -1427,10 +1815,11 @@ app.post('/api/game/cards/delete', (req: Request, res: Response) => {
 
 // Get user's saved card history (previous days / archived cards)
 app.get('/api/game/cards/history', (req: Request, res: Response) => {
-  const userId = req.headers['x-user-id'] as string || req.query.userId as string;
-  if (!userId) {
-    return res.status(401).json({ error: 'User ID is required to access card history.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required to access card history.' });
   }
+  const userId = session.user.id;
 
   const todayStr = getLocalDateString();
   const historyCards = Array.from(cardsMap.values()).filter(
@@ -1442,16 +1831,22 @@ app.get('/api/game/cards/history', (req: Request, res: Response) => {
 
 // Restore a saved card to today's active session (does NOT automatically register it)
 app.post('/api/game/cards/restore', (req: Request, res: Response) => {
-  const { cardId, userId } = req.body;
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const { cardId, userId: requestedUserId } = req.body || {};
+  if (requestedUserId && String(requestedUserId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
   const card = cardsMap.get(cardId);
   if (!card) {
     return res.status(404).json({ error: 'Card not found.' });
   }
-  if (card.userId !== userId) {
+  if (card.userId !== session.user.id) {
     return res.status(403).json({ error: 'Unauthorized. You do not own this card.' });
   }
 
-  // Restore to today's active display, but keep isRegistered = false unless explicitly registered in this game
   card.isArchived = false;
   card.cardDateString = getLocalDateString();
   card.gameId = currentGame.id;
@@ -1462,13 +1857,16 @@ app.post('/api/game/cards/restore', (req: Request, res: Response) => {
 
 // PART 1 (3): Generate cards (strictly unregistered)
 app.post('/api/game/cards/generate', (req: Request, res: Response) => {
-  const userId = req.body.userId || (req.headers['x-user-id'] as string);
-  const count = req.body.count ?? req.body.quantity;
-  const numCount = parseInt(count, 10);
-
-  if (!userId) {
-    return res.status(401).json({ error: 'User authentication required.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'User authentication required.' });
   }
+  if (req.body?.userId && String(req.body.userId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const userId = session.user.id;
+  const count = req.body?.count ?? req.body?.quantity;
+  const numCount = parseInt(count, 10);
 
   if (isNaN(numCount) || numCount < 1 || numCount > 10) {
     return res.status(400).json({ error: 'Card quantity must be between 1 and 10.' });
@@ -1489,7 +1887,6 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
 
   for (let i = 0; i < numCount; i++) {
     const cardIndex = existingActiveCards.length + i + 1;
-    // ALWAYS generated as unregistered: isRegistered = false
     const card = generateBingoCard(currentGame.id, userId, cardIndex, false);
     cardsMap.set(card.id, card);
     newCards.push(card);
@@ -1506,21 +1903,27 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
 });
 
 // Register Card (Atomic, explicit action)
-app.post('/api/game/cards/register', async (req: Request, res: Response) => {
-  const { cardId, userId } = req.body;
+app.post('/api/game/cards/register', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const { cardId, userId: requestedUserId } = req.body || {};
+  if (requestedUserId && String(requestedUserId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const userId = session.user.id;
 
-  if (!cardId || !userId) {
-    return res.status(400).json({ error: 'Card ID and User ID are required.' });
+  if (!cardId) {
+    return res.status(400).json({ error: 'Card ID is required.' });
   }
 
-  // 0. Check global service suspension
   if (isBingoSuspended) {
     return res.status(503).json({
       error: 'Bingo games are currently suspended by the administrator.',
     });
   }
 
-  // 1. Verify game status
   if (
     !currentGame.registrationOpen ||
     currentGame.status !== 'registration_open'
@@ -1530,7 +1933,6 @@ app.post('/api/game/cards/register', async (req: Request, res: Response) => {
     });
   }
 
-  // 2. Fetch card and verify ownership
   const card = cardsMap.get(cardId);
   if (!card) {
     return res.status(404).json({ error: 'Card not found in active session.' });
@@ -1539,13 +1941,11 @@ app.post('/api/game/cards/register', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Unauthorized. You do not own this card.' });
   }
 
-  // 3. Check if card is blocked in the CURRENT game
   const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
   if (isBlockedInCurrentGame) {
     return res.status(403).json({ error: 'Cannot register a blocked card.' });
   }
 
-  // 4. ATOMIC CONCURRENCY CHECK FOR CURRENT GAME
   const regKey = getRegKey(currentGame.id, cardId);
   const existingReg = registrationsMap.get(regKey);
   if (existingReg) {
@@ -1565,25 +1965,6 @@ app.post('/api/game/cards/register', async (req: Request, res: Response) => {
     }
   }
 
-  // 4b. Wallet Ledger Check & Atomic Debit
-  let debitedWallet = null;
-  const entryFee = typeof currentGame.entryPrice === 'number' ? currentGame.entryPrice : 0;
-  if (entryFee > 0) {
-    const debitResult = await WalletLedgerService.debitGameEntry(userId, entryFee, currentGame.id, cardId);
-    if (!debitResult.success) {
-      return res.status(400).json({
-        error: debitResult.message,
-        message: debitResult.message,
-      });
-    }
-    debitedWallet = debitResult.wallet || null;
-    const callerUser = users.get(userId);
-    if (callerUser && debitResult.wallet) {
-      callerUser.balance = debitResult.wallet.availableBalance;
-    }
-  }
-
-  // 5. Register atomically to current user for this game
   const newRegistration: CardRegistration = {
     id: `reg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     gameId: currentGame.id,
@@ -1603,13 +1984,6 @@ app.post('/api/game/cards/register', async (req: Request, res: Response) => {
   updateRegisteredPlayersCount();
   saveStateToDisk();
 
-  if (debitedWallet) {
-    broadcastEvent('WALLET_UPDATED', {
-      userId,
-      wallet: debitedWallet,
-    });
-  }
-
   broadcastEvent('CARD_REGISTERED', {
     cardId,
     gameId: currentGame.id,
@@ -1626,16 +2000,22 @@ app.post('/api/game/cards/register', async (req: Request, res: Response) => {
 
 // PART 5: Manual marking & cross-card synchronization
 app.post('/api/game/cards/mark', (req: Request, res: Response) => {
-  const { cardId, userId, row, col, marked, autoComplete } = req.body;
-  const effectiveUserId = userId || (req.headers['x-user-id'] as string);
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required to mark cards.' });
+  }
+  const { cardId, userId: requestedUserId, row, col, marked, autoComplete } = req.body || {};
+  if (requestedUserId && String(requestedUserId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const effectiveUserId = session.user.id;
 
   const card = cardsMap.get(cardId);
   if (!card) {
     return res.status(404).json({ error: 'Card not found.' });
   }
 
-  // Verify ownership
-  if (effectiveUserId && card.userId !== effectiveUserId) {
+  if (card.userId !== effectiveUserId) {
     return res.status(403).json({ error: 'Unauthorized to mark another user’s card.' });
   }
 
@@ -1644,7 +2024,6 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
   }
 
   if (row === 2 && col === 2) {
-    // FREE space always marked
     card.marked[2][2] = true;
     return res.json({ success: true, card, syncedCards: [] });
   }
@@ -1653,17 +2032,8 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
 
   if (row >= 0 && row < 5 && col >= 0 && col < 5) {
     const num = card.matrix[row][col];
-
-    // Update current card marking state safely
     card.marked[row][col] = Boolean(marked);
 
-    // Cross-card synchronization when Auto Complete is enabled
-    // Synchronize ONLY across other eligible cards owned by the authenticated player:
-    // - Same player ID
-    // - Same game ID
-    // - Registered card
-    // - Not blocked and not archived
-    // - Number actually exists on the other card's matrix
     if (autoComplete && typeof num === 'number') {
       const todayStr = getLocalDateString();
       cardsMap.forEach((otherCard) => {
@@ -1706,10 +2076,14 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
 
 // PART 6 (A): Clear player's marked numbers on their own cards
 app.post('/api/game/cards/clear-marks', (req: Request, res: Response) => {
-  const { userId } = req.body;
-  if (!userId) {
-    return res.status(401).json({ error: 'User ID is required.' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
   }
+  if (req.body?.userId && String(req.body.userId) !== session.user.id) {
+    return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const userId = session.user.id;
 
   let clearedCount = 0;
   cardsMap.forEach((card) => {
@@ -1717,7 +2091,7 @@ app.post('/api/game/cards/clear-marks', (req: Request, res: Response) => {
       for (let r = 0; r < 5; r++) {
         for (let c = 0; c < 5; c++) {
           if (r === 2 && c === 2) {
-            card.marked[r][c] = true; // FREE space stays marked
+            card.marked[r][c] = true;
           } else {
             card.marked[r][c] = false;
           }
@@ -1735,7 +2109,7 @@ app.post('/api/game/cards/clear-marks', (req: Request, res: Response) => {
 app.post('/api/game/setup', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   // Reject configuration if setup is locked or if game is not in setup/next_game state
@@ -1832,7 +2206,7 @@ app.post('/api/game/setup', (req: Request, res: Response) => {
 app.post('/api/game/registration/open', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   // Prevent opening registration while countdown, gameplay, or winner review is underway
@@ -1928,7 +2302,7 @@ app.post('/api/game/registration/open', (req: Request, res: Response) => {
 app.post('/api/game/registration/close', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   currentGame.status = 'registration_closed';
@@ -1956,7 +2330,7 @@ app.post('/api/game/registration/close', (req: Request, res: Response) => {
 app.post('/api/game/registration/toggle', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { open } = req.body;
@@ -1985,7 +2359,7 @@ app.post('/api/game/registration/toggle', (req: Request, res: Response) => {
 app.post('/api/game/start', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   // State prerequisite validations
@@ -2094,7 +2468,7 @@ app.post('/api/game/start', (req: Request, res: Response) => {
 app.post('/api/game/stop', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   clearAllGameTimers();
@@ -2129,7 +2503,7 @@ app.post('/api/game/stop', (req: Request, res: Response) => {
 app.post('/api/game/resume', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   if (isBingoSuspended) {
@@ -2167,7 +2541,7 @@ app.post('/api/game/resume', (req: Request, res: Response) => {
 app.post('/api/game/cancel', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   clearAllGameTimers();
@@ -2186,7 +2560,7 @@ app.post('/api/game/cancel', (req: Request, res: Response) => {
 app.post('/api/game/call-number', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   if (currentGame.status === 'starting_countdown' || currentGame.status === 'pre_game_countdown') {
@@ -2236,7 +2610,7 @@ app.post('/api/game/call-number', (req: Request, res: Response) => {
 app.post('/api/game/auto-call', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { active, intervalSeconds } = req.body;
@@ -2265,7 +2639,19 @@ app.post('/api/game/auto-call', (req: Request, res: Response) => {
 
 // PART 4: 15-SECOND WINNER CLAIM WINDOW & MULTIPLE WINNERS
 app.post('/api/game/claim', (req: Request, res: Response) => {
-  const { cardId, userId, userName, autoComplete, clientMarked } = req.body;
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({
+      success: false,
+      reason: session.error || 'Authentication required to submit a Bingo claim.',
+    });
+  }
+  const { cardId, userId: requestedUserId, autoComplete, clientMarked } = req.body || {};
+  if (requestedUserId && String(requestedUserId) !== session.user.id) {
+    return res.status(403).json({ success: false, reason: 'Unauthorized user ID spoofing rejected.' });
+  }
+  const userId = session.user.id;
+  const userName = session.user.displayName;
 
   // 0. Check global service suspension
   if (isBingoSuspended) {
@@ -2551,7 +2937,7 @@ app.post('/api/game/claim', (req: Request, res: Response) => {
 app.post('/api/game/block-card', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { cardId, reason, blockedBy } = req.body;
@@ -2586,7 +2972,7 @@ app.post('/api/game/block-card', (req: Request, res: Response) => {
 app.post('/api/game/unblock-card', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { cardId } = req.body;
@@ -2608,7 +2994,7 @@ app.post('/api/game/unblock-card', (req: Request, res: Response) => {
 app.post('/api/game/reset', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   clearAllGameTimers();
@@ -2688,87 +3074,248 @@ app.post('/api/game/reset', (req: Request, res: Response) => {
   res.json({ success: true, game: currentGame });
 });
 
-// Authentication endpoints
-app.post('/api/auth/login', (req: Request, res: Response) => {
-  const { username, password } = req.body;
-  if (!username || !password) {
+// Authentication endpoints (scrypt password verification + SQLite-backed session tokens + rate limiting)
+app.post('/api/auth/login', authRateLimiter, (req: Request, res: Response) => {
+  const rawIdentifier = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!rawIdentifier || !rawPassword) {
     return res.status(400).json({ error: 'Username/Email and password are required.' });
   }
-
-  const foundUser = Array.from(users.values()).find(
-    (u) =>
-      u.id === username ||
-      u.username.toLowerCase() === username.toLowerCase() ||
-      u.email.toLowerCase() === username.toLowerCase()
-  );
-
-  if (!foundUser) {
-    if (password.length >= 4) {
-      const isHostRequested = username.toLowerCase().includes('host') || username.toLowerCase().includes('admin');
-      const newUser: User = {
-        id: `usr-${Date.now()}`,
-        username: username.toLowerCase().replace(/\s+/g, '_'),
-        displayName: username,
-        email: username.includes('@') ? username : `${username}@bingo.app`,
-        role: isHostRequested ? 'host' : 'player',
-        balance: 50.0,
-        stats: { gamesPlayed: 0, bingosWon: 0, cardsPlayed: 0 },
-      };
-      users.set(newUser.id, newUser);
-      initWalletForUser(newUser.id, newUser.balance, 'ETB');
-      saveStateToDisk();
-      return res.json({ success: true, user: newUser, token: `jwt-${newUser.id}` });
-    }
-    return res.status(401).json({ error: 'Invalid credentials. Password must be at least 4 characters.' });
+  if (rawIdentifier.length > 120 || rawPassword.length > 128) {
+    return res.status(400).json({ error: 'Invalid credentials format.' });
   }
 
-  const wallet = WalletLedgerService.getWallet(foundUser.id);
-  foundUser.balance = wallet.availableBalance;
-  res.json({ success: true, user: foundUser, token: `jwt-${foundUser.id}` });
+  const dbUser = getUserByIdentifier(rawIdentifier);
+  if (!dbUser) {
+    return res.status(401).json({ error: 'Invalid username/email or password.' });
+  }
+
+  const now = Date.now();
+  if (dbUser.locked_until && now < Number(dbUser.locked_until)) {
+    const retryAfterSec = Math.max(1, Math.ceil((Number(dbUser.locked_until) - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    return res.status(429).json({
+      error: `Account temporarily locked due to repeated failed sign-in attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minute(s).`,
+      retryAfterSeconds: retryAfterSec,
+    });
+  }
+
+  const accountStatus = dbUser.account_status || 'active';
+  if (accountStatus !== 'active') {
+    return res.status(403).json({
+      error: `Account is currently ${accountStatus}. Contact an administrator for assistance.`,
+    });
+  }
+
+  if (!verifyPassword(rawPassword, dbUser.password_hash)) {
+    const lockInfo = recordFailedLoginAttempt(dbUser.id);
+    if (lockInfo.lockedUntil) {
+      return res.status(429).json({
+        error: 'Too many failed sign-in attempts. Account temporarily locked for 5 minutes.',
+      });
+    }
+    return res.status(401).json({ error: 'Invalid username/email or password.' });
+  }
+
+  resetFailedLoginAttempts(dbUser.id);
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const { token, expiresAt } = issueAuthToken(dbUser, {
+    ipAddress: forwarded || req.ip || '',
+    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+  });
+  const synced = syncUserBalanceFromDb(dbUser.id);
+  return res.json({ success: true, user: synced, token, expiresAt });
 });
 
-app.post('/api/auth/register', (req: Request, res: Response) => {
-  const { username, email, displayName, role } = req.body;
-  if (!username || !email) {
-    return res.status(400).json({ error: 'Username and email are required.' });
+app.post('/api/auth/register', authRateLimiter, (req: Request, res: Response) => {
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawDisplayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!rawUsername || !rawEmail || !rawPassword) {
+    return res.status(400).json({ error: 'Username, email, and password are required.' });
+  }
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(rawUsername)) {
+    return res.status(400).json({
+      error: 'Username must be 3–32 characters and contain only letters, numbers, underscores, dots, or hyphens.',
+    });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail.length > 120) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+  if (rawPassword.length < 6 || rawPassword.length > 128) {
+    return res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
   }
 
-  const existing = Array.from(users.values()).find(
-    (u) => u.username.toLowerCase() === username.toLowerCase() || u.email.toLowerCase() === email.toLowerCase()
-  );
-
-  if (existing) {
-    return res.status(400).json({ error: 'A user with this username or email already exists.' });
+  const existingInDb = sqliteDb
+    .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1')
+    .get(rawUsername, rawEmail) as { id: string } | undefined;
+  if (existingInDb) {
+    return res.status(409).json({ error: 'A user with this username or email already exists.' });
   }
 
+  const passwordHash = hashPassword(rawPassword);
   const newUser: User = {
-    id: `usr-${Date.now()}`,
-    username,
-    displayName: displayName || username,
-    email,
-    role: role === 'host' ? 'host' : 'player',
-    balance: 50.0,
+    id: `usr-${crypto.randomUUID().slice(0, 12)}`,
+    username: rawUsername,
+    displayName: (rawDisplayName || rawUsername).slice(0, 64),
+    email: rawEmail,
+    // Public self-registration ALWAYS creates a standard player with zero starting balance
+    role: 'player',
+    balance: 0,
     stats: { gamesPlayed: 0, bingosWon: 0, cardsPlayed: 0 },
   };
 
-  users.set(newUser.id, newUser);
-  initWalletForUser(newUser.id, newUser.balance, 'ETB');
+  adminWalletService.syncUserRecord({ ...newUser, passwordHash });
+  const synced = syncUserBalanceFromDb(newUser.id) || newUser;
+  const dbRow = getUserById(synced.id)!;
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const { token, expiresAt } = issueAuthToken(dbRow, {
+    ipAddress: forwarded || req.ip || '',
+    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+  });
   saveStateToDisk();
-  res.json({ success: true, user: newUser, token: `jwt-${newUser.id}` });
+  return res.status(201).json({ success: true, user: synced, token, expiresAt });
 });
 
 app.get('/api/auth/me', (req: Request, res: Response) => {
-  const userId = (req.headers['x-user-id'] as string) || (req.query.userId as string);
-  if (!userId) {
-    return res.status(401).json({ error: 'Not authenticated' });
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Not authenticated' });
   }
-  const user = users.get(userId);
-  if (!user) {
-    return res.status(404).json({ error: 'User not found' });
+  const user = syncUserBalanceFromDb(session.user.id) || session.user;
+  return res.json(user);
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (session.authenticated && session.jti) {
+    revokeSessionByJti(session.jti, 'user_logout');
   }
-  const wallet = WalletLedgerService.getWallet(user.id);
-  user.balance = wallet.availableBalance;
-  res.json(user);
+  return res.json({ success: true, message: 'Signed out securely.' });
+});
+
+app.post('/api/auth/change-password', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Current password and new password are required.' });
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
+  }
+  if (currentPassword === newPassword) {
+    return res.status(400).json({ error: 'New password must be different from your current password.' });
+  }
+
+  const dbUser = getUserById(session.user.id);
+  if (!dbUser || !verifyPassword(currentPassword, dbUser.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  updateUserPasswordAndRevokeSessions(dbUser.id, newPassword, 'user_password_change');
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const { token, expiresAt } = issueAuthToken(dbUser, {
+    ipAddress: forwarded || req.ip || '',
+    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+  });
+  logAuditEvent(
+    dbUser.id,
+    dbUser.display_name,
+    dbUser.role,
+    'PASSWORD_CHANGED',
+    'player',
+    dbUser.id,
+    `User @${dbUser.username} changed their password and rotated active sessions.`,
+    'info'
+  );
+  saveStateToDisk();
+  return res.json({
+    success: true,
+    message: 'Password updated and previous sessions revoked.',
+    token,
+    expiresAt,
+    user: syncUserBalanceFromDb(dbUser.id) || session.user,
+  });
+});
+
+app.post('/api/auth/password-reset/request', authRateLimiter, (req: Request, res: Response) => {
+  const identifier = typeof req.body?.usernameOrEmail === 'string' ? req.body.usernameOrEmail.trim() : '';
+  if (!identifier) {
+    return res.status(400).json({ error: 'Username or email is required.' });
+  }
+  const dbUser = getUserByIdentifier(identifier);
+  if (dbUser) {
+    createPasswordResetToken(dbUser.id, 'self_service_request');
+    logAuditEvent(
+      dbUser.id,
+      dbUser.display_name,
+      dbUser.role,
+      'PASSWORD_RESET_REQUESTED',
+      'player',
+      dbUser.id,
+      `Password reset requested for @${dbUser.username}. Administrator approval or reset code verification required.`,
+      'info'
+    );
+    saveStateToDisk();
+  }
+  return res.json({
+    success: true,
+    message:
+      'If an account matches that username or email, a password reset request has been recorded. Contact an administrator for your one-time reset code.',
+  });
+});
+
+app.post('/api/auth/password-reset/confirm', authRateLimiter, (req: Request, res: Response) => {
+  const identifier = typeof req.body?.usernameOrEmail === 'string' ? req.body.usernameOrEmail.trim() : '';
+  const resetToken = typeof req.body?.resetToken === 'string' ? req.body.resetToken.trim() : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!identifier || !resetToken || !newPassword) {
+    return res.status(400).json({ error: 'Username/email, reset code, and new password are required.' });
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
+  }
+
+  const dbUser = getUserByIdentifier(identifier);
+  if (!dbUser) {
+    return res.status(400).json({ error: 'Invalid or expired password reset token.' });
+  }
+
+  const result = consumePasswordResetToken(dbUser.id, resetToken, newPassword);
+  if (!result.success) {
+    return res.status(400).json({ error: result.error || 'Invalid or expired password reset token.' });
+  }
+
+  logAuditEvent(
+    dbUser.id,
+    dbUser.display_name,
+    dbUser.role,
+    'PASSWORD_RESET_COMPLETED',
+    'player',
+    dbUser.id,
+    `Password reset completed for @${dbUser.username}; all prior sessions revoked.`,
+    'warning'
+  );
+  saveStateToDisk();
+  return res.json({
+    success: true,
+    message: 'Password reset successfully. Please sign in with your new password.',
+  });
+});
+
+app.get('/api/auth/sse-ticket', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const { ticket, expiresAt } = issueSseTicket(session.user.id, session.user.role);
+  return res.json({ ticket, expiresAt });
 });
 
 // ==========================================
@@ -2779,7 +3326,7 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
 app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { action, actor, severity, search, limit } = req.query;
@@ -2805,7 +3352,7 @@ app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
     );
   }
 
-  const max = limit ? parseInt(String(limit), 10) : 100;
+  const max = limit ? Math.min(500, Math.max(1, parseInt(String(limit), 10) || 100)) : 100;
   res.json(filtered.slice(0, max));
 });
 
@@ -2813,7 +3360,7 @@ app.get('/api/admin/audit-logs', (req: Request, res: Response) => {
 app.get('/api/admin/players', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const playerList = Array.from(users.values()).map((u) => {
@@ -2833,19 +3380,35 @@ app.get('/api/admin/players', (req: Request, res: Response) => {
 
 // Update User Role (Admin only)
 app.post('/api/admin/players/update-role', (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to alter account roles.' });
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({
+      error: auth.error || 'Super Administrator permission required to alter account roles.',
+    });
   }
 
-  const { targetUserId, newRole } = req.body;
-  const targetUser = users.get(targetUserId);
+  const { targetUserId, newRole } = req.body || {};
+  const validRoles: Array<'player' | 'host' | 'admin'> = ['player', 'host', 'admin'];
+  if (!targetUserId || !validRoles.includes(newRole)) {
+    return res.status(400).json({ error: 'Valid targetUserId and role (player, host, or admin) are required.' });
+  }
+  if (targetUserId === auth.caller.id && newRole !== 'admin') {
+    return res.status(400).json({ error: 'Cannot remove your own administrator role while signed in.' });
+  }
+
+  const targetUser = syncUserBalanceFromDb(targetUserId);
   if (!targetUser) {
     return res.status(404).json({ error: 'Target user not found.' });
   }
 
   const oldRole = targetUser.role;
   targetUser.role = newRole;
+  adminWalletService.syncUserRecord(targetUser);
+  if (oldRole !== newRole) {
+    revokeAllUserSessions(targetUserId, 'role_updated');
+  }
+  const syncedTarget = syncUserBalanceFromDb(targetUserId) || targetUser;
+
   logAuditEvent(
     auth.caller.id,
     auth.caller.displayName,
@@ -2853,11 +3416,12 @@ app.post('/api/admin/players/update-role', (req: Request, res: Response) => {
     'ROLE_UPDATED',
     'player',
     targetUserId,
-    `Changed role for ${targetUser.displayName} from ${oldRole} to ${newRole}`,
+    `Changed role for ${syncedTarget.displayName} from ${oldRole} to ${newRole}`,
     'warning'
   );
 
-  res.json({ success: true, user: targetUser });
+  saveStateToDisk();
+  res.json({ success: true, user: syncedTarget });
 });
 
 // ============================================================
@@ -2868,7 +3432,12 @@ app.post('/api/admin/players/update-role', (req: Request, res: Response) => {
 app.get('/api/admin/users', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+
+  const dbIds = sqliteDb.prepare('SELECT id FROM users ORDER BY created_at ASC').all() as Array<{ id: string }>;
+  for (const row of dbIds) {
+    syncUserBalanceFromDb(row.id);
   }
 
   const userList = Array.from(users.values()).map((u) => {
@@ -2888,12 +3457,12 @@ app.get('/api/admin/users', (req: Request, res: Response) => {
 
 // Create new user (Admin only)
 app.post('/api/admin/users', (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to create user accounts.' });
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({ error: auth.error || 'Super Administrator permission required to create user accounts.' });
   }
 
-  const { username, displayName, email, role, balance } = req.body;
+  const { username, displayName, email, role, balance, password } = req.body || {};
   if (!username || !String(username).trim()) {
     return res.status(400).json({ error: 'Username is required.' });
   }
@@ -2902,23 +3471,39 @@ app.post('/api/admin/users', (req: Request, res: Response) => {
   }
 
   const cleanUsername = String(username).trim().toLowerCase();
-  const usernameExists = Array.from(users.values()).some(
-    (u) => u.username.toLowerCase() === cleanUsername
-  );
-  if (usernameExists) {
-    return res.status(400).json({ error: `Username "${username}" is already taken.` });
+  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(cleanUsername)) {
+    return res.status(400).json({ error: 'Username must be 3–32 characters (letters, numbers, _, ., -).' });
   }
+  const cleanEmail = email && String(email).trim() ? String(email).trim().toLowerCase() : `${cleanUsername}@bingo.app`;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return res.status(400).json({ error: 'Valid email address is required.' });
+  }
+
+  const existingInDb = sqliteDb
+    .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1')
+    .get(cleanUsername, cleanEmail) as { id: string } | undefined;
+  if (existingInDb) {
+    return res.status(409).json({ error: `Username "${cleanUsername}" or email "${cleanEmail}" is already taken.` });
+  }
+
+  const rawPass = typeof password === 'string' ? password : '';
+  if (rawPass && (rawPass.length < 6 || rawPass.length > 128)) {
+    return res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+  }
+  const effectivePassword = rawPass || crypto.randomBytes(18).toString('base64url');
+  const passwordHash = hashPassword(effectivePassword);
 
   const validRoles: ('player' | 'host' | 'admin')[] = ['player', 'host', 'admin'];
   const userRole = validRoles.includes(role) ? role : 'player';
-  const initialBalance = parseFloat(balance) >= 0 ? parseFloat(balance) : 100.0;
+  const parsedBal = parseFloat(balance);
+  const initialBalance = Number.isFinite(parsedBal) && parsedBal >= 0 ? Math.round(parsedBal * 100) / 100 : 0;
   const newUserId = `usr-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
 
   const newUser: User = {
     id: newUserId,
     username: cleanUsername,
-    displayName: String(displayName).trim(),
-    email: email && String(email).trim() ? String(email).trim() : `${cleanUsername}@bingo.app`,
+    displayName: String(displayName).trim().slice(0, 64),
+    email: cleanEmail,
     role: userRole,
     balance: initialBalance,
     stats: {
@@ -2928,9 +3513,8 @@ app.post('/api/admin/users', (req: Request, res: Response) => {
     },
   };
 
-  users.set(newUserId, newUser);
-  const createdWallet = initWalletForUser(newUserId, initialBalance, 'ETB');
-  newUser.balance = createdWallet.availableBalance;
+  adminWalletService.syncUserRecord({ ...newUser, passwordHash });
+  const syncedUser = syncUserBalanceFromDb(newUserId) || newUser;
 
   logAuditEvent(
     auth.caller.id,
@@ -2939,65 +3523,74 @@ app.post('/api/admin/users', (req: Request, res: Response) => {
     'USER_CREATED',
     'player',
     newUserId,
-    `Created new user account "${newUser.displayName}" (@${newUser.username}) with role: ${newUser.role}, balance: ${newUser.balance.toFixed(2)} ETB`,
+    `Created new user account "${syncedUser.displayName}" (@${syncedUser.username}) with role: ${syncedUser.role}, balance: ${syncedUser.balance.toFixed(2)} ETB`,
     'info'
   );
 
   saveStateToDisk();
-  res.json({ success: true, user: newUser });
+  res.status(201).json({ success: true, user: syncedUser });
 });
 
-// Update user details & role (Admin only — any balance update is routed through atomic wallet ledger)
-app.post('/api/admin/users/:id/update', async (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to update user accounts.' });
+// Update user details & role (Admin only)
+app.post('/api/admin/users/:id/update', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({ error: auth.error || 'Super Administrator permission required to update user accounts.' });
   }
 
   const targetUserId = req.params.id;
-  const targetUser = users.get(targetUserId);
+  const targetUser = syncUserBalanceFromDb(targetUserId);
   if (!targetUser) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
-  const { displayName, email, role, balance } = req.body;
+  const { displayName, email, role, balance } = req.body || {};
   const oldRole = targetUser.role;
-  const currentWallet = WalletLedgerService.getWallet(targetUserId);
-  const oldBalance = currentWallet.availableBalance;
+  const oldBalance = targetUser.balance;
 
-  if (displayName && String(displayName).trim()) {
-    targetUser.displayName = String(displayName).trim();
-  }
-  if (email && String(email).trim()) {
-    targetUser.email = String(email).trim();
-  }
   if (role && ['player', 'host', 'admin'].includes(role)) {
+    if (targetUserId === auth.caller.id && role !== 'admin') {
+      return res.status(400).json({ error: 'Cannot demote your own active administrator account.' });
+    }
     targetUser.role = role;
   }
 
+  if (displayName && String(displayName).trim()) {
+    targetUser.displayName = String(displayName).trim().slice(0, 64);
+  }
+  if (email && String(email).trim()) {
+    const cleanEmail = String(email).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+    targetUser.email = cleanEmail;
+  }
+
+  adminWalletService.syncUserRecord(targetUser);
+  if (oldRole !== targetUser.role) {
+    revokeAllUserSessions(targetUserId, 'role_updated_by_admin');
+  }
+
   if (balance !== undefined && !isNaN(parseFloat(balance)) && parseFloat(balance) >= 0) {
-    const desiredBalance = parseFloat(parseFloat(balance).toFixed(2));
-    const delta = parseFloat((desiredBalance - oldBalance).toFixed(2));
+    const desired = parseFloat(parseFloat(balance).toFixed(2));
+    const delta = parseFloat((desired - oldBalance).toFixed(2));
     if (Math.abs(delta) >= 0.01) {
-      const adjResult = await WalletLedgerService.adminAdjustBalance(
-        targetUserId,
-        Math.abs(delta),
-        delta > 0 ? 'ADMIN_CREDIT' : 'ADMIN_DEBIT',
-        auth.caller.id,
-        'Account balance updated via User Management'
-      );
-      if (!adjResult.success) {
-        return res.status(400).json({ error: adjResult.message });
-      }
-      if (adjResult.wallet) {
-        targetUser.balance = adjResult.wallet.availableBalance;
-        broadcastEvent('WALLET_UPDATED', {
-          userId: targetUserId,
-          wallet: adjResult.wallet,
-        });
-      }
+      adminWalletService.adjustBalanceAdmin({
+        userId: targetUserId,
+        direction: delta >= 0 ? 'credit' : 'debit',
+        amountEtb: Math.abs(delta),
+        reason: 'Admin direct account balance update',
+        admin: {
+          id: auth.caller.id,
+          displayName: auth.caller.displayName,
+          role: 'admin',
+        },
+        idempotencyKey: `user-update-${targetUserId}-${Date.now()}`,
+      });
     }
   }
+
+  const syncedTarget = syncUserBalanceFromDb(targetUserId) || targetUser;
 
   logAuditEvent(
     auth.caller.id,
@@ -3006,78 +3599,122 @@ app.post('/api/admin/users/:id/update', async (req: Request, res: Response) => {
     'USER_UPDATED',
     'player',
     targetUserId,
-    `Updated user ${targetUser.displayName} (Role: ${oldRole} -> ${targetUser.role}, Balance: ${oldBalance.toFixed(2)} -> ${targetUser.balance.toFixed(2)} ETB)`,
+    `Updated user ${syncedTarget.displayName} (Role: ${oldRole} -> ${syncedTarget.role}, Balance: ${oldBalance.toFixed(2)} -> ${syncedTarget.balance.toFixed(2)} ETB)`,
     'warning'
   );
 
   saveStateToDisk();
-  res.json({ success: true, user: targetUser });
+  res.json({ success: true, user: syncedTarget });
 });
 
-// Adjust user wallet balance (Add or Deduct funds)
-app.post('/api/admin/users/:id/adjust-balance', async (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to adjust balances.' });
+// Issue one-time password reset token for a user & revoke existing sessions (Admin only)
+app.post('/api/admin/users/:id/reset-password', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({
+      error: auth.error || 'Administrator permission required to issue password resets.',
+    });
   }
 
   const targetUserId = req.params.id;
-  const targetUser = users.get(targetUserId);
+  const targetDbUser = getUserById(targetUserId);
+  if (!targetDbUser) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  const { resetToken, expiresAt } = createPasswordResetToken(targetUserId, auth.caller.id);
+  revokeAllUserSessions(targetUserId, 'admin_password_reset_issued');
+
+  logAuditEvent(
+    auth.caller.id,
+    auth.caller.displayName,
+    auth.caller.role,
+    'ADMIN_PASSWORD_RESET_ISSUED',
+    'player',
+    targetUserId,
+    `Administrator issued one-time password reset token for @${targetDbUser.username} and revoked active sessions.`,
+    'warning'
+  );
+  saveStateToDisk();
+
+  return res.json({
+    success: true,
+    userId: targetUserId,
+    username: targetDbUser.username,
+    resetToken,
+    expiresAt,
+  });
+});
+
+// Adjust user wallet balance (Add or Deduct funds)
+app.post('/api/admin/users/:id/adjust-balance', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({ error: auth.error || 'Super Administrator permission required to adjust balances.' });
+  }
+
+  const targetUserId = req.params.id;
+  const targetUser = syncUserBalanceFromDb(targetUserId);
   if (!targetUser) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
-  const { amount, type, reason } = req.body;
+  const { amount, type, reason } = req.body || {};
   const numAmount = parseFloat(amount);
   if (isNaN(numAmount) || numAmount <= 0) {
     return res.status(400).json({ error: 'Adjustment amount must be a positive number.' });
   }
 
   const isDeduct = type === 'deduct';
-  const previousBalance = targetUser.balance;
+  try {
+    const adjResult = adminWalletService.adjustBalanceAdmin({
+      userId: targetUserId,
+      direction: isDeduct ? 'debit' : 'credit',
+      amountEtb: numAmount,
+      reason: String(reason || '').trim() || `Admin ${isDeduct ? 'debit' : 'credit'} balance adjustment`,
+      admin: {
+        id: auth.caller.id,
+        displayName: auth.caller.displayName,
+        role: 'admin',
+      },
+      idempotencyKey:
+        (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+        `legacy-adj-${targetUserId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    });
 
-  const adjResult = await WalletLedgerService.adminAdjustBalance(
-    targetUserId,
-    numAmount,
-    isDeduct ? 'ADMIN_DEBIT' : 'ADMIN_CREDIT',
-    auth.caller.id,
-    reason || 'Administrative adjustment'
-  );
+    const syncedTarget = syncUserBalanceFromDb(targetUserId) || targetUser;
 
-  if (!adjResult.success) {
-    return res.status(400).json({ error: adjResult.message });
+    logAuditEvent(
+      auth.caller.id,
+      auth.caller.displayName,
+      auth.caller.role,
+      'BALANCE_ADJUSTED',
+      'player',
+      targetUserId,
+      `${isDeduct ? 'Deducted' : 'Credited'} ${numAmount.toFixed(2)} ETB to ${syncedTarget.displayName} (Balance: ${adjResult.previousBalance.toFixed(2)} -> ${adjResult.newBalance.toFixed(2)} ETB)${reason ? ` - Reason: ${reason}` : ''}`,
+      'info'
+    );
+
+    saveStateToDisk();
+    return res.json({
+      success: true,
+      user: syncedTarget,
+      previousBalance: adjResult.previousBalance,
+      newBalance: adjResult.newBalance,
+    });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    return res.status(500).json({ error: 'Failed to adjust balance.' });
   }
-
-  if (adjResult.wallet) {
-    targetUser.balance = adjResult.wallet.availableBalance;
-  }
-
-  logAuditEvent(
-    auth.caller.id,
-    auth.caller.displayName,
-    auth.caller.role,
-    'BALANCE_ADJUSTED',
-    'player',
-    targetUserId,
-    `${isDeduct ? 'Deducted' : 'Credited'} ${numAmount.toFixed(2)} ETB to ${targetUser.displayName} (Balance: ${previousBalance.toFixed(2)} -> ${targetUser.balance.toFixed(2)})${reason ? ` - Reason: ${reason}` : ''}`,
-    'info'
-  );
-
-  saveStateToDisk();
-
-  broadcastEvent('WALLET_UPDATED', {
-    userId: targetUserId,
-    wallet: adjResult.wallet,
-  });
-
-  res.json({ success: true, user: targetUser, previousBalance, newBalance: targetUser.balance });
 });
 
 // Reset user stats
 app.post('/api/admin/users/:id/reset-stats', (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to reset stats.' });
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({ error: auth.error || 'Super Administrator permission required to reset stats.' });
   }
 
   const targetUserId = req.params.id;
@@ -3091,6 +3728,7 @@ app.post('/api/admin/users/:id/reset-stats', (req: Request, res: Response) => {
     bingosWon: 0,
     cardsPlayed: 0,
   };
+  adminWalletService.syncUserRecord(targetUser);
 
   logAuditEvent(
     auth.caller.id,
@@ -3107,11 +3745,11 @@ app.post('/api/admin/users/:id/reset-stats', (req: Request, res: Response) => {
   res.json({ success: true, user: targetUser });
 });
 
-// Delete user account
+// Delete user account (protects financial audit/ledger history)
 app.delete('/api/admin/users/:id', (req: Request, res: Response) => {
-  const auth = verifyHostAuthorization(req);
-  if (!auth.authorized || auth.caller?.role !== 'admin') {
-    return res.status(403).json({ error: 'Super Administrator permission required to delete user accounts.' });
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized || !auth.caller) {
+    return res.status(auth.status || 403).json({ error: auth.error || 'Super Administrator permission required to delete user accounts.' });
   }
 
   const targetUserId = req.params.id;
@@ -3119,11 +3757,29 @@ app.delete('/api/admin/users/:id', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Cannot delete your own active administrator account.' });
   }
 
-  const targetUser = users.get(targetUserId);
+  const targetUser = syncUserBalanceFromDb(targetUserId);
   if (!targetUser) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
+  const ledgerCount = (
+    sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM wallet_ledger WHERE user_id = ?').get(targetUserId) as { cnt: number }
+  ).cnt;
+  const depositCount = (
+    sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM telebirr_deposits WHERE player_id = ?').get(targetUserId) as { cnt: number }
+  ).cnt;
+  const withdrawalCount = (
+    sqliteDb.prepare('SELECT COUNT(*) AS cnt FROM withdrawal_requests WHERE user_id = ?').get(targetUserId) as { cnt: number }
+  ).cnt;
+
+  if (ledgerCount > 0 || depositCount > 0 || withdrawalCount > 0) {
+    return res.status(409).json({
+      error:
+        'Cannot permanently delete an account that has wallet ledger, deposit, or withdrawal history. Suspend or freeze the account instead to preserve financial audit records.',
+    });
+  }
+
+  sqliteDb.prepare('DELETE FROM users WHERE id = ?').run(targetUserId);
   users.delete(targetUserId);
 
   logAuditEvent(
@@ -3140,10 +3796,11 @@ app.delete('/api/admin/users/:id', (req: Request, res: Response) => {
   saveStateToDisk();
   res.json({ success: true, deletedUserId: targetUserId });
 });
+
 app.get('/api/admin/cards', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { status, search } = req.query;
@@ -3205,7 +3862,7 @@ app.get('/api/admin/cards', (req: Request, res: Response) => {
 app.get('/api/admin/claims', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const claimsWithDetails = claims.map((cl) => {
@@ -3225,13 +3882,16 @@ app.get('/api/admin/claims', (req: Request, res: Response) => {
 app.post('/api/admin/claims/approve', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { claimId } = req.body;
   const claim = claims.find((c) => c.id === claimId);
   if (!claim) {
     return res.status(404).json({ error: 'Claim not found.' });
+  }
+  if (claim.status === 'confirmed' || claim.status === 'rejected') {
+    return res.status(409).json({ error: `Cannot approve a claim that is already ${claim.status}.` });
   }
 
   claim.status = 'approved';
@@ -3262,13 +3922,16 @@ app.post('/api/admin/claims/approve', (req: Request, res: Response) => {
 app.post('/api/admin/claims/reject', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { claimId, reason, blockCard } = req.body;
   const claim = claims.find((c) => c.id === claimId);
   if (!claim) {
     return res.status(404).json({ error: 'Claim not found.' });
+  }
+  if (claim.status === 'confirmed') {
+    return res.status(409).json({ error: 'Cannot reject a claim that has already been confirmed and paid.' });
   }
 
   const rejectionReason = (reason && String(reason).trim()) || 'Claim rejected by administrator review.';
@@ -3278,7 +3941,6 @@ app.post('/api/admin/claims/reject', (req: Request, res: Response) => {
 
   const card = cardsMap.get(claim.cardId);
 
-  // Technical errors must not automatically result in card blocking
   if (blockCard && card) {
     card.isBlocked = true;
     card.blockReason = rejectionReason;
@@ -3315,16 +3977,31 @@ app.post('/api/admin/claims/reject', (req: Request, res: Response) => {
 });
 
 // Stage 6: Confirm Winner (Admin officially confirms winner after verification)
-app.post('/api/admin/claims/confirm-winner', async (req: Request, res: Response) => {
+app.post('/api/admin/claims/confirm-winner', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { claimId } = req.body;
   const claim = claims.find((c) => c.id === claimId);
   if (!claim) {
     return res.status(404).json({ error: 'Claim not found.' });
+  }
+  if (claim.status === 'rejected') {
+    return res.status(409).json({ error: 'Cannot confirm a rejected claim as winner.' });
+  }
+
+  const alreadyConfirmedWinner = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
+  if (claim.status === 'confirmed' && alreadyConfirmedWinner) {
+    return res.json({
+      success: true,
+      alreadyConfirmed: true,
+      claim,
+      winner: alreadyConfirmedWinner,
+      winners: currentGame.winners,
+      game: currentGame,
+    });
   }
 
   const card = cardsMap.get(claim.cardId);
@@ -3338,8 +4015,7 @@ app.post('/api/admin/claims/confirm-winner', async (req: Request, res: Response)
     currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
   }
 
-  // Record official winner and card
-  let winner = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
+  let winner = alreadyConfirmedWinner;
   if (!winner) {
     winner = {
       id: `win-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
@@ -3359,22 +4035,33 @@ app.post('/api/admin/claims/confirm-winner', async (req: Request, res: Response)
     currentGame.winners.push(winner);
   }
 
-  // Recalculate split prize pool among all confirmed winners
   const winnerCount = Math.max(1, currentGame.winners.length);
   const splitPrize = parseFloat((currentGame.totalPrizePool / winnerCount).toFixed(2));
   currentGame.winners.forEach((w) => {
     w.prizeAmount = splitPrize;
   });
 
-  // Credit winner user account and ledger
-  const winnerUser = users.get(claim.userId);
+  const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
   if (winnerUser) {
-    if (splitPrize > 0) {
-      await WalletLedgerService.creditGameWin(claim.userId, splitPrize, currentGame.id, claim.cardId);
-      const userWallet = WalletLedgerService.getWallet(claim.userId);
-      winnerUser.balance = userWallet.availableBalance;
+    const prizeCredit = adminWalletService.recordBingoPrizeCredit({
+      userId: claim.userId,
+      amountEtb: splitPrize,
+      gameId: currentGame.id,
+      gameCode: currentGame.gameCode,
+      winnerId: winner.id,
+      claimId: claim.id,
+      cardId: claim.cardId,
+      winningPattern: winner.winningPattern,
+      winnerCount,
+      actorId: auth.caller!.id,
+    });
+    if (prizeCredit && !prizeCredit.alreadyApplied) {
+      winnerUser.balance = prizeCredit.newBalance;
+      winnerUser.stats.bingosWon += 1;
+      adminWalletService.syncUserRecord(winnerUser);
+    } else if (prizeCredit) {
+      winnerUser.balance = prizeCredit.newBalance;
     }
-    winnerUser.stats.bingosWon += 1;
   }
 
   stopAutoCaller();
@@ -3386,7 +4073,7 @@ app.post('/api/admin/claims/confirm-winner', async (req: Request, res: Response)
     'WINNER_OFFICIALLY_CONFIRMED',
     'winner',
     winner.id,
-    `Admin officially confirmed winner ${claim.userName} (${claim.cardId}). Prize: $${splitPrize}`,
+    `Admin officially confirmed winner ${claim.userName} (${claim.cardId}). Prize: ${splitPrize.toFixed(2)} ETB`,
     'info'
   );
 
@@ -3402,7 +4089,7 @@ app.post('/api/admin/claims/confirm-winner', async (req: Request, res: Response)
 app.post('/api/admin/game/finalize-winners', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   stopAutoCaller();
@@ -3448,10 +4135,10 @@ app.post('/api/admin/game/finalize-winners', (req: Request, res: Response) => {
 });
 
 // Legacy resolve claim endpoint (maintained for backwards compatibility)
-app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
+app.post('/api/admin/claims/resolve', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const { claimId, action, reason, blockCard } = req.body;
@@ -3463,6 +4150,9 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
   const card = cardsMap.get(claim.cardId);
 
   if (action === 'approve') {
+    if (claim.status === 'confirmed' || claim.status === 'rejected') {
+      return res.status(409).json({ error: `Cannot approve a claim that is already ${claim.status}.` });
+    }
     claim.status = 'approved';
     claim.verifiedAt = Date.now();
     delete claim.rejectionReason;
@@ -3473,6 +4163,14 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
   }
 
   if (action === 'confirm') {
+    if (claim.status === 'rejected') {
+      return res.status(409).json({ error: 'Cannot confirm a rejected claim.' });
+    }
+    const existingWin = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
+    if (claim.status === 'confirmed' && existingWin) {
+      return res.json({ success: true, alreadyConfirmed: true, claim, game: currentGame });
+    }
+
     claim.status = 'confirmed';
     claim.verifiedAt = Date.now();
     delete claim.rejectionReason;
@@ -3483,9 +4181,9 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
       currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
     }
 
-    const existingWin = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
-    if (!existingWin) {
-      const winner: Winner = {
+    let winner = existingWin;
+    if (!winner) {
+      winner = {
         id: `win-manual-${Date.now()}`,
         gameId: currentGame.id,
         claimId: claim.id,
@@ -3509,14 +4207,27 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
       w.prizeAmount = splitPrize;
     });
 
-    const winnerUser = users.get(claim.userId);
+    const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
     if (winnerUser) {
-      if (splitPrize > 0) {
-        await WalletLedgerService.creditGameWin(claim.userId, splitPrize, currentGame.id, claim.cardId);
-        const userWallet = WalletLedgerService.getWallet(claim.userId);
-        winnerUser.balance = userWallet.availableBalance;
+      const prizeCredit = adminWalletService.recordBingoPrizeCredit({
+        userId: claim.userId,
+        amountEtb: splitPrize,
+        gameId: currentGame.id,
+        gameCode: currentGame.gameCode,
+        winnerId: winner.id,
+        claimId: claim.id,
+        cardId: claim.cardId,
+        winningPattern: winner.winningPattern,
+        winnerCount,
+        actorId: auth.caller!.id,
+      });
+      if (prizeCredit && !prizeCredit.alreadyApplied) {
+        winnerUser.balance = prizeCredit.newBalance;
+        winnerUser.stats.bingosWon += 1;
+        adminWalletService.syncUserRecord(winnerUser);
+      } else if (prizeCredit) {
+        winnerUser.balance = prizeCredit.newBalance;
       }
-      winnerUser.stats.bingosWon += 1;
     }
 
     stopAutoCaller();
@@ -3559,6 +4270,9 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
 
     return res.json({ success: true, claim, game: currentGame });
   } else {
+    if (claim.status === 'confirmed') {
+      return res.status(409).json({ error: 'Cannot reject a claim that has already been confirmed.' });
+    }
     claim.status = 'rejected';
     claim.verifiedAt = Date.now();
     claim.rejectionReason = reason || 'Host rejected claim';
@@ -3585,12 +4299,52 @@ app.post('/api/admin/claims/resolve', async (req: Request, res: Response) => {
   }
 });
 
-// Game History & Reports
-app.get('/api/admin/history', (_req: Request, res: Response) => {
+// CSV cell neutralizer for formula injection protection
+function sanitizeHistoryCsvCell(val: string | number | undefined | null): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
+  let str = String(val);
+  if (/^[=+\-@\t\r]/.test(str) && !/^-?\d+(?:\.\d+)?$/.test(str.trim())) {
+    str = `'${str}`;
+  }
+  return `"${str.replace(/"/g, '""')}"`;
+}
+
+// Player-scoped Game History (authenticated user sees only games they participated in, other players' cards redacted)
+app.get('/api/game/history', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+  }
+  const uid = session.user.id;
+  const scoped = historicalGames
+    .filter((g) => {
+      const hasUserCard = g.participantCards?.some((c) => c.userId === uid);
+      const hasWon = g.winners?.some((w) => w.userId === uid);
+      const hasBlocked = g.blockedCards?.some((b) => b.userId === uid);
+      return hasUserCard || hasWon || hasBlocked;
+    })
+    .map((g) => ({
+      ...g,
+      participantCards: (g.participantCards || []).filter((c) => c.userId === uid),
+    }));
+  res.json(scoped);
+});
+
+// Admin Game History & Reports (Host/Admin only)
+app.get('/api/admin/history', (req: Request, res: Response) => {
+  const auth = verifyHostAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
   res.json(historicalGames);
 });
 
 app.get('/api/admin/history/:id', (req: Request, res: Response) => {
+  const auth = verifyHostAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
   const game = historicalGames.find((g) => g.id === req.params.id);
   if (!game) {
     return res.status(404).json({ error: 'Historical game not found.' });
@@ -3599,6 +4353,10 @@ app.get('/api/admin/history/:id', (req: Request, res: Response) => {
 });
 
 app.get('/api/admin/history/:id/export', (req: Request, res: Response) => {
+  const auth = verifyHostAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
   const game = historicalGames.find((g) => g.id === req.params.id);
   if (!game) {
     return res.status(404).json({ error: 'Game not found.' });
@@ -3608,13 +4366,23 @@ app.get('/api/admin/history/:id/export', (req: Request, res: Response) => {
   if (format === 'csv') {
     let csv = 'GameID,Title,WinningRule,Status,BallsCalled,DurationMinutes,PrizePool,WinnersCount,WinnerNames\n';
     const winnerNames = game.winners.map((w) => `${w.displayName} (${w.cardId})`).join('; ');
-    csv += `"${game.id}","${game.title}","${game.winningRule}","${game.status}",${game.ballsCalledCount},${game.durationMinutes},${game.prizePool},${game.winners.length},"${winnerNames}"\n\n`;
+    csv += [
+      sanitizeHistoryCsvCell(game.id),
+      sanitizeHistoryCsvCell(game.title),
+      sanitizeHistoryCsvCell(game.winningRule),
+      sanitizeHistoryCsvCell(game.status),
+      game.ballsCalledCount,
+      game.durationMinutes,
+      game.prizePool,
+      game.winners.length,
+      sanitizeHistoryCsvCell(winnerNames),
+    ].join(',') + '\n\n';
     csv += 'CallSequence,Letter,Number,CalledTimestamp\n';
     game.ballSequence.forEach((b) => {
-      csv += `${b.sequence},"${b.letter}",${b.number},${b.calledAt}\n`;
+      csv += `${b.sequence},${sanitizeHistoryCsvCell(b.letter)},${b.number},${b.calledAt}\n`;
     });
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', `attachment; filename="${game.id}-report.csv"`);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${game.id.replace(/[^a-zA-Z0-9_-]/g, '')}-report.csv"`);
     return res.send(csv);
   }
 
@@ -3625,7 +4393,7 @@ app.get('/api/admin/history/:id/export', (req: Request, res: Response) => {
 app.get('/api/admin/settings', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
   res.json(systemSettings);
 });
@@ -3633,16 +4401,77 @@ app.get('/api/admin/settings', (req: Request, res: Response) => {
 app.post('/api/admin/settings', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
-  systemSettings = { ...systemSettings, ...req.body };
-  if (req.body.maxCardsPerPlayer) {
-    currentGame.maxCardsPerPlayer = req.body.maxCardsPerPlayer;
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const nextSettings: SystemSettings = { ...systemSettings };
+
+  if (body.defaultAutoCallInterval !== undefined) {
+    const val = Number(body.defaultAutoCallInterval);
+    if (!Number.isFinite(val) || val < 2 || val > 60) {
+      return res.status(400).json({ error: 'defaultAutoCallInterval must be between 2 and 60 seconds.' });
+    }
+    nextSettings.defaultAutoCallInterval = Math.round(val);
+    currentGame.autoCallIntervalSeconds = nextSettings.defaultAutoCallInterval;
   }
-  if (req.body.defaultAutoCallInterval) {
-    currentGame.autoCallIntervalSeconds = req.body.defaultAutoCallInterval;
+  if (body.maxCardsPerPlayer !== undefined) {
+    const val = Number(body.maxCardsPerPlayer);
+    if (!Number.isFinite(val) || val < 1 || val > 50) {
+      return res.status(400).json({ error: 'maxCardsPerPlayer must be between 1 and 50.' });
+    }
+    nextSettings.maxCardsPerPlayer = Math.round(val);
+    currentGame.maxCardsPerPlayer = nextSettings.maxCardsPerPlayer;
   }
+  if (body.claimWindowDurationSeconds !== undefined) {
+    const val = Number(body.claimWindowDurationSeconds);
+    if (!Number.isFinite(val) || val < 5 || val > 120) {
+      return res.status(400).json({ error: 'claimWindowDurationSeconds must be between 5 and 120.' });
+    }
+    nextSettings.claimWindowDurationSeconds = Math.round(val);
+  }
+  if (body.countdownDurationSeconds !== undefined) {
+    const val = Number(body.countdownDurationSeconds);
+    if (!Number.isFinite(val) || val < 5 || val > 120) {
+      return res.status(400).json({ error: 'countdownDurationSeconds must be between 5 and 120.' });
+    }
+    nextSettings.countdownDurationSeconds = Math.round(val);
+  }
+  if (body.autoCallInitialDelaySeconds !== undefined) {
+    const val = Number(body.autoCallInitialDelaySeconds);
+    if (!Number.isFinite(val) || val < 0 || val > 60) {
+      return res.status(400).json({ error: 'autoCallInitialDelaySeconds must be between 0 and 60.' });
+    }
+    nextSettings.autoCallInitialDelaySeconds = Math.round(val);
+  }
+  if (body.defaultPrizeAmount !== undefined) {
+    const val = Number(body.defaultPrizeAmount);
+    if (!Number.isFinite(val) || val < 0 || val > 10_000_000) {
+      return res.status(400).json({ error: 'defaultPrizeAmount must be non-negative.' });
+    }
+    nextSettings.defaultPrizeAmount = Math.round(val * 100) / 100;
+  }
+  if (body.defaultEntryPrice !== undefined) {
+    const val = Number(body.defaultEntryPrice);
+    if (!Number.isFinite(val) || val < 0 || val > 1_000_000) {
+      return res.status(400).json({ error: 'defaultEntryPrice must be non-negative.' });
+    }
+    nextSettings.defaultEntryPrice = Math.round(val * 100) / 100;
+  }
+  if (typeof body.requireManualClaimVerification === 'boolean') {
+    nextSettings.requireManualClaimVerification = body.requireManualClaimVerification;
+  }
+  if (typeof body.autoBlockFalseClaims === 'boolean') {
+    nextSettings.autoBlockFalseClaims = body.autoBlockFalseClaims;
+  }
+  if (typeof body.announcementsEnabled === 'boolean') {
+    nextSettings.announcementsEnabled = body.announcementsEnabled;
+  }
+  if (typeof body.maintenanceMode === 'boolean') {
+    nextSettings.maintenanceMode = body.maintenanceMode;
+  }
+
+  systemSettings = nextSettings;
 
   logAuditEvent(
     auth.caller!.id,
@@ -3664,7 +4493,7 @@ app.post('/api/admin/settings', (req: Request, res: Response) => {
 app.post('/api/game/pause', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   const activePlayStatuses = ['in_progress', 'running', 'starting_countdown', 'pre_game_countdown'];
@@ -3709,7 +4538,7 @@ app.get('/api/game/service-status', (_req: Request, res: Response) => {
 app.post('/api/admin/service/stop', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   isBingoSuspended = true;
@@ -3759,13 +4588,12 @@ app.post('/api/admin/service/stop', (req: Request, res: Response) => {
 app.post('/api/admin/service/start', (req: Request, res: Response) => {
   const auth = verifyHostAuthorization(req);
   if (!auth.authorized) {
-    return res.status(403).json({ error: auth.error });
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
   isBingoSuspended = false;
   currentGame.isServiceSuspended = false;
 
-  // Clean current-game card area for new round (ready for fresh registrations)
   registrationsMap.clear();
   cardsMap.forEach((c) => {
     c.isRegistered = false;
@@ -3788,6 +4616,7 @@ app.post('/api/admin/service/start', (req: Request, res: Response) => {
   currentGame.numberCallingStartTimestamp = undefined;
 
   currentGame.announcements = ['registration closed'];
+  const notification = 'Bingo service resumed by administrator';
 
   logAuditEvent(
     auth.caller!.id,
@@ -3819,806 +4648,4902 @@ app.post('/api/admin/service/start', (req: Request, res: Response) => {
 });
 
 // ==========================================
-// REAL-MONEY WALLET & PAYMENT API ENDPOINTS
+// VERIFY.ET TRANSACTION VERIFICATION & PAYMENT SETTINGS API
 // ==========================================
 
-// Authenticate player or caller against authoritative users registry
-function verifyAuthenticatedPlayer(req: Request): { authenticated: boolean; user?: User; error?: string } {
-  const userId =
-    (req.headers['x-user-id'] as string) ||
-    (typeof req.query.userId === 'string' ? req.query.userId : '') ||
-    (req.body && typeof req.body.userId === 'string' ? req.body.userId : '');
-  const cleanId = (userId || '').trim();
-  if (!cleanId) {
-    return { authenticated: false, error: 'Authentication required. Please sign in.' };
-  }
-  const user = users.get(cleanId);
-  if (!user) {
-    return { authenticated: false, error: 'Authenticated player account not found.' };
-  }
-  return { authenticated: true, user };
+type VerifyEtMethod = 'telebirr' | 'cbe';
+
+interface VerifyEtSettlementAccountMatch {
+  matched: boolean;
+  ambiguous: boolean;
+  matchType?: string | null;
+  matchConfidence?: string | null;
+  source?: string | null;
+  reason?: string | null;
+  receiverAccount?: string | null;
+  matchedSettlementAccount?: string | null;
 }
 
-// Public-to-authenticated Telebirr deposit receiving instructions (configured by admins, zero secrets)
-app.get('/api/wallet/deposit-config', (_req: Request, res: Response) => {
-  const config = WalletLedgerService.getTelebirrConfig();
-  res.json({
-    success: true,
-    config,
-  });
-});
+interface VerifyEtNormalizedDetails {
+  status: string | null;
+  senderName: string | null;
+  senderAccount: string | null;
+  receiverName: string | null;
+  receiverAccount: string | null;
+  transactionDate: string | null;
+  amount: number | string | null;
+  currency: string | null;
+  referenceNumber: string | null;
+}
 
-// Get current player's wallet & recent transactions
-app.get('/api/wallet', (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
+interface VerifyEtDepositValidation {
+  hasAssignedAccounts: boolean;
+  receiverMatched: boolean;
+  ambiguous?: boolean;
+  matchedAccountId?: string | null;
+  matchedAccountNumber?: string | null;
+  matchedAccountName?: string | null;
+  expectedAmount: number | null;
+  verifiedAmount: number | null;
+  amountMatched: boolean | null;
+  canMakeDeposit: boolean;
+  message: string;
+  settlementAccountMatch?: VerifyEtSettlementAccountMatch | null;
+}
+
+function cleanupPendingVerificationMeta() {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  let removed = false;
+  for (const [key, value] of pendingVerificationMeta.entries()) {
+    if (value.createdAt < cutoff) {
+      pendingVerificationMeta.delete(key);
+      removed = true;
+    }
   }
-  const userId = auth.user.id;
-  const wallet = WalletLedgerService.getWallet(userId);
-  const recentTransactions = WalletLedgerService.getTransactions(userId, 15);
-
-  auth.user.balance = wallet.availableBalance;
-
-  res.json({
-    success: true,
-    wallet,
-    recentTransactions,
-  });
-});
-
-// Get player full transaction ledger history
-app.get('/api/wallet/transactions', (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
+  if (removed) {
+    saveStateToDisk();
   }
-  const limit = parseInt(req.query.limit as string, 10) || 50;
-  const list = WalletLedgerService.getTransactions(auth.user.id, limit);
+}
 
-  res.json({
-    success: true,
-    transactions: list,
-  });
-});
-
-// Initiate & verify Telebirr deposit via Verify.et provider adapter
-app.post('/api/wallet/deposit/verify', async (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, statusCode: 'VERIFICATION_FAILED', message: auth.error });
+function findActivePendingByReferenceKey(referenceKey: string): PendingVerificationMeta | null {
+  const activeCutoff = Date.now() - 15 * 60 * 1000;
+  let latest: PendingVerificationMeta | null = null;
+  for (const entry of pendingVerificationMeta.values()) {
+    if (entry.referenceKey === referenceKey && entry.createdAt >= activeCutoff) {
+      if (!latest || entry.createdAt > latest.createdAt) {
+        latest = entry;
+      }
+    }
   }
-  const userId = auth.user.id;
-  const { transactionNumber, amount, expectedAmount, senderPhone } = req.body;
-  const requestedAmount = parseFloat(amount ?? expectedAmount);
+  return latest;
+}
 
-  if (isNaN(requestedAmount) || requestedAmount <= 0) {
-    return res.status(400).json({
-      success: false,
-      statusCode: 'VERIFICATION_FAILED',
-      message: 'Please enter a valid deposit amount in ETB.',
+// Strict server-side administrator-only authorization (Bearer token + DB session verified)
+function verifyAdminAuthorization(req: Request): {
+  authorized: boolean;
+  status?: number;
+  caller?: User;
+  jti?: string;
+  error?: string;
+} {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return {
+      authorized: false,
+      status: session.statusCode || 401,
+      error: session.error || 'Authentication required. Please sign in as an administrator.',
+    };
+  }
+  const caller = syncUserBalanceFromDb(session.user.id) || (session.user as User);
+  if (caller.role !== 'admin') {
+    if (req.path.startsWith('/api/admin/')) {
+      try {
+        adminWalletService.recordManipulatedRequestAlert({
+          playerId: caller.id,
+          endpoint: `${req.method} ${req.path}`,
+          reason: `Unauthorized non-admin user @${caller.username} (${caller.role}) attempted admin action.`,
+          metadata: { role: caller.role },
+        });
+        saveStateToDisk();
+      } catch {
+        // Ignore secondary logging errors on auth rejection
+      }
+    }
+    return {
+      authorized: false,
+      status: 403,
+      caller,
+      error: 'Access denied. Only administrators can perform this action.',
+    };
+  }
+  return { authorized: true, caller, jti: session.jti };
+}
+
+function detectManipulatedDepositPayload(
+  req: Request,
+  user: User,
+  endpoint: string
+): { tampered: boolean; status?: number; reason?: string; code?: string } {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return {
+      tampered: true,
+      status: 400,
+      code: 'INVALID_PAYLOAD',
+      reason: 'Request body must be a JSON object.',
+    };
+  }
+
+  const record = body as Record<string, unknown>;
+  const providerVal =
+    typeof record.method === 'string'
+      ? record.method
+      : typeof record.provider === 'string'
+      ? record.provider
+      : null;
+  const refVal =
+    typeof record.reference === 'string'
+      ? record.reference
+      : typeof record.confirmedReferenceId === 'string'
+      ? record.confirmedReferenceId
+      : null;
+
+  if (
+    ('userId' in record && record.userId !== undefined && String(record.userId).trim() !== user.id) ||
+    ('playerId' in record && record.playerId !== undefined && String(record.playerId).trim() !== user.id)
+  ) {
+    const reason = 'Attempted userId/playerId spoofing in deposit verification payload.';
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: providerVal,
+      transactionReference: refVal,
+      endpoint,
+      reason,
+      metadata: {
+        submittedUserId: record.userId ?? null,
+        submittedPlayerId: record.playerId ?? null,
+      },
     });
+    saveStateToDisk();
+    return { tampered: true, status: 403, code: 'FORBIDDEN_USER_SPOOFING', reason };
   }
 
-  if (!transactionNumber || typeof transactionNumber !== 'string') {
-    return res.status(400).json({
-      success: false,
-      statusCode: 'VERIFICATION_FAILED',
-      message: 'Telebirr transaction number is required.',
+  const forbiddenFields = [
+    'verified',
+    'credited',
+    'status',
+    'depositStatus',
+    'processingStatus',
+    'verificationStatus',
+    'balance',
+    'balanceMinor',
+    'verifiedAmount',
+    'verifiedAmountMinor',
+    'walletLedgerId',
+    'alreadyApplied',
+  ];
+  const injected = forbiddenFields.filter((f) => f in record && record[f] !== undefined);
+  if (injected.length > 0) {
+    const reason = `Client attempted to inject restricted settlement field(s): ${injected.join(', ')}.`;
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: providerVal,
+      transactionReference: refVal,
+      endpoint,
+      reason,
+      metadata: { injectedFields: injected },
     });
+    saveStateToDisk();
+    return { tampered: true, status: 400, code: 'FORBIDDEN_CLIENT_SETTLEMENT_FIELDS', reason };
   }
 
-  const result = await WalletLedgerService.initiateDeposit(
-    userId,
-    requestedAmount,
-    transactionNumber,
-    senderPhone
+  if ('currency' in record && record.currency !== undefined) {
+    const curr = String(record.currency).trim().toUpperCase();
+    if (curr !== 'ETB') {
+      const reason = `Tampered deposit currency '${curr}' submitted (only ETB allowed).`;
+      adminWalletService.recordManipulatedRequestAlert({
+        playerId: user.id,
+        provider: providerVal,
+        transactionReference: refVal,
+        endpoint,
+        reason,
+        metadata: { currency: curr },
+      });
+      saveStateToDisk();
+      return { tampered: true, status: 400, code: 'INVALID_CURRENCY', reason };
+    }
+  }
+
+  const acctIdRaw =
+    typeof record.selectedReceivingAccountId === 'string'
+      ? record.selectedReceivingAccountId.trim()
+      : typeof record.receivingAccountId === 'string'
+      ? record.receivingAccountId.trim()
+      : '';
+  if (acctIdRaw) {
+    const matchedAcct = adminWalletService
+      .listReceivingAccounts()
+      .find((a) => a.id === acctIdRaw && a.isActive && a.isAuthorized);
+    if (!matchedAcct) {
+      const reason = `Attempted deposit verification against inactive, unauthorized, or unknown receiving account '${acctIdRaw}'.`;
+      adminWalletService.recordManipulatedRequestAlert({
+        playerId: user.id,
+        provider: providerVal,
+        transactionReference: refVal,
+        endpoint,
+        reason,
+        metadata: { receivingAccountId: acctIdRaw },
+      });
+      saveStateToDisk();
+      return { tampered: true, status: 400, code: 'UNAUTHORIZED_RECEIVING_ACCOUNT', reason };
+    }
+  }
+
+  return { tampered: false };
+}
+
+function detectManipulatedWithdrawalPayload(
+  req: Request,
+  user: User,
+  endpoint: string
+): { tampered: boolean; status?: number; reason?: string; code?: string } {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return {
+      tampered: true,
+      status: 400,
+      code: 'INVALID_PAYLOAD',
+      reason: 'Request body must be a JSON object.',
+    };
+  }
+
+  const record = body as Record<string, unknown>;
+  const providerVal = typeof record.provider === 'string' ? record.provider : null;
+  const destVal =
+    typeof record.destinationAccount === 'string'
+      ? record.destinationAccount
+      : typeof record.telebirrPhone === 'string'
+      ? record.telebirrPhone
+      : null;
+
+  if (
+    ('userId' in record && record.userId !== undefined && String(record.userId).trim() !== user.id) ||
+    ('playerId' in record && record.playerId !== undefined && String(record.playerId).trim() !== user.id)
+  ) {
+    const reason = 'Attempted userId/playerId spoofing in withdrawal payload.';
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: providerVal,
+      transactionReference: destVal,
+      endpoint,
+      reason,
+      metadata: {
+        submittedUserId: record.userId ?? null,
+        submittedPlayerId: record.playerId ?? null,
+      },
+    });
+    saveStateToDisk();
+    return { tampered: true, status: 403, code: 'FORBIDDEN_USER_SPOOFING', reason };
+  }
+
+  const forbiddenFields = [
+    'status',
+    'balance',
+    'balanceMinor',
+    'reservedBalance',
+    'reservedBalanceMinor',
+    'availableBalance',
+    'holdTransactionId',
+    'settlementTransactionId',
+    'approvedBy',
+    'approvedAt',
+    'paidBy',
+    'paidAt',
+    'outgoingPaymentRef',
+    'outgoingTelebirrRef',
+    'alreadyApplied',
+  ];
+  const injected = forbiddenFields.filter((f) => f in record && record[f] !== undefined);
+  if (injected.length > 0) {
+    const reason = `Client attempted to inject restricted withdrawal settlement field(s): ${injected.join(', ')}.`;
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: providerVal,
+      transactionReference: destVal,
+      endpoint,
+      reason,
+      metadata: { injectedFields: injected },
+    });
+    saveStateToDisk();
+    return { tampered: true, status: 403, code: 'FORBIDDEN_CLIENT_SETTLEMENT_FIELDS', reason };
+  }
+
+  if ('currency' in record && record.currency !== undefined) {
+    const curr = String(record.currency).trim().toUpperCase();
+    if (curr !== 'ETB') {
+      const reason = `Tampered withdrawal currency '${curr}' submitted (only ETB allowed).`;
+      adminWalletService.recordManipulatedRequestAlert({
+        playerId: user.id,
+        provider: providerVal,
+        transactionReference: destVal,
+        endpoint,
+        reason,
+        metadata: { currency: curr },
+      });
+      saveStateToDisk();
+      return { tampered: true, status: 400, code: 'INVALID_CURRENCY', reason };
+    }
+  }
+
+  return { tampered: false };
+}
+
+function canonicalAccountKey(method: VerifyEtMethod, raw: string): string {
+  const stripped = raw.trim().replace(/[\s\-()]/g, '');
+  if (method === 'telebirr') {
+    const noPlus = stripped.startsWith('+') ? stripped.slice(1) : stripped;
+    if (noPlus.startsWith('251') && noPlus.length === 12) {
+      return `0${noPlus.slice(3)}`;
+    }
+    return noPlus.toLowerCase();
+  }
+  return stripped.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+}
+
+function validateReceivingAccountInput(
+  rawMethod: unknown,
+  rawAccountNumber: unknown,
+  rawAccountName: unknown
+): {
+  valid: boolean;
+  error?: string;
+  method?: VerifyEtMethod;
+  accountNumber?: string;
+  accountName?: string;
+} {
+  if (rawMethod !== 'telebirr' && rawMethod !== 'cbe') {
+    return { valid: false, error: 'Payment method must be either telebirr or cbe.' };
+  }
+  if (typeof rawAccountNumber !== 'string' || !rawAccountNumber.trim()) {
+    return {
+      valid: false,
+      error:
+        rawMethod === 'telebirr'
+          ? 'Telebirr receiving phone number is required.'
+          : 'CBE receiving bank account number is required.',
+    };
+  }
+
+  const trimmedNum = rawAccountNumber.trim();
+  const compact = trimmedNum.replace(/[\s\-()]/g, '');
+
+  if (rawMethod === 'telebirr') {
+    if (!/^(?:\+?251|0)[79]\d{8}$/.test(compact)) {
+      return {
+        valid: false,
+        error:
+          'Invalid Telebirr phone number. Enter a valid Ethiopian phone number (e.g. 0911223344 or +251911223344).',
+      };
+    }
+  } else {
+    if (!/^\d{10,16}$/.test(compact)) {
+      return {
+        valid: false,
+        error:
+          'Invalid CBE bank account number. Enter a valid 10–16 digit CBE account number (typically 13 digits).',
+      };
+    }
+  }
+
+  const cleanName = typeof rawAccountName === 'string' ? rawAccountName.trim() : '';
+  if (cleanName.length < 2 || cleanName.length > 80) {
+    return {
+      valid: false,
+      error: 'Account holder name is required (2–80 characters).',
+    };
+  }
+
+  return {
+    valid: true,
+    method: rawMethod,
+    accountNumber: compact.startsWith('+') ? compact : compact,
+    accountName: cleanName,
+  };
+}
+
+function parseNumericAmount(rawAmount: number | string | null | undefined): number | null {
+  if (typeof rawAmount === 'number') {
+    return Number.isFinite(rawAmount) ? rawAmount : null;
+  }
+  if (typeof rawAmount === 'string') {
+    const cleaned = rawAmount.replace(/,/g, '').replace(/[^0-9.\-]/g, '');
+    if (!cleaned) return null;
+    const parsed = Number(cleaned);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function evaluateDepositMatch(
+  normalized: {
+    transaction: VerifyEtNormalizedDetails | null;
+    settlementAccountMatch?: VerifyEtSettlementAccountMatch | null;
+  },
+  expectedAmount: number | null,
+  snapshot: SettlementAccountSnapshot | null,
+  method?: VerifyEtMethod
+): VerifyEtDepositValidation & { verifiedCurrency: string; currencyMatched: boolean } {
+  const verifiedAmount = parseNumericAmount(normalized.transaction?.amount);
+  const rawCurrency = normalized.transaction?.currency;
+  const verifiedCurrency =
+    typeof rawCurrency === 'string' && rawCurrency.trim().length > 0
+      ? rawCurrency.trim().toUpperCase()
+      : 'ETB';
+  const currencyMatched = verifiedCurrency === 'ETB';
+
+  const expectedMinor =
+    expectedAmount !== null && Number.isFinite(expectedAmount) && expectedAmount > 0
+      ? Math.round(expectedAmount * 100)
+      : null;
+  const verifiedMinor =
+    verifiedAmount !== null && Number.isFinite(verifiedAmount) && verifiedAmount > 0
+      ? Math.round(verifiedAmount * 100)
+      : null;
+  const amountMatched =
+    expectedMinor !== null && verifiedMinor !== null
+      ? verifiedMinor === expectedMinor
+      : false;
+
+  if (!snapshot) {
+    return {
+      hasAssignedAccounts: false,
+      receiverMatched: false,
+      ambiguous: false,
+      matchedAccountId: null,
+      matchedAccountNumber: null,
+      matchedAccountName: null,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched,
+      canMakeDeposit: false,
+      settlementAccountMatch: normalized.settlementAccountMatch ?? null,
+      message:
+        'The receiving account could not be confirmed because no active receiving account snapshot was associated with this request.',
+    };
+  }
+
+  const matchInfo = normalized.settlementAccountMatch;
+  if (!matchInfo) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: false,
+      ambiguous: false,
+      matchedAccountId: null,
+      matchedAccountNumber: null,
+      matchedAccountName: null,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched,
+      canMakeDeposit: false,
+      settlementAccountMatch: null,
+      message:
+        'The receiving account could not be confirmed because Verify.ET did not return settlementAccountMatch details.',
+    };
+  }
+
+  if (matchInfo.ambiguous !== false) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: false,
+      ambiguous: true,
+      matchedAccountId: null,
+      matchedAccountNumber: null,
+      matchedAccountName: null,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched,
+      canMakeDeposit: false,
+      settlementAccountMatch: matchInfo,
+      message:
+        matchInfo.reason ||
+        'The receiving account could not be confirmed because settlement account matching was ambiguous.',
+    };
+  }
+
+  if (matchInfo.matched !== true) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: false,
+      ambiguous: false,
+      matchedAccountId: null,
+      matchedAccountNumber: null,
+      matchedAccountName: null,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched,
+      canMakeDeposit: false,
+      settlementAccountMatch: matchInfo,
+      message:
+        matchInfo.reason ||
+        'The receiving account could not be confirmed against the configured receiving account.',
+    };
+  }
+
+  // Verify the matched settlement account (when returned) matches the configured active account
+  if (
+    method &&
+    matchInfo.matchedSettlementAccount &&
+    !matchInfo.matchedSettlementAccount.includes('*') &&
+    canonicalAccountKey(method, matchInfo.matchedSettlementAccount) !==
+      canonicalAccountKey(method, snapshot.accountNumber)
+  ) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: false,
+      ambiguous: false,
+      matchedAccountId: null,
+      matchedAccountNumber: null,
+      matchedAccountName: null,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched,
+      canMakeDeposit: false,
+      settlementAccountMatch: matchInfo,
+      message: `Matched settlement account (${matchInfo.matchedSettlementAccount}) does not match configured receiving account (${snapshot.accountNumber}).`,
+    };
+  }
+
+  if (!currencyMatched) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: true,
+      ambiguous: false,
+      matchedAccountId: snapshot.id,
+      matchedAccountNumber: snapshot.accountNumber,
+      matchedAccountName: snapshot.accountName,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched: false,
+      amountMatched: false,
+      canMakeDeposit: false,
+      settlementAccountMatch: matchInfo,
+      message: `Verified transaction currency (${verifiedCurrency}) does not match expected currency (ETB).`,
+    };
+  }
+
+  if (!amountMatched) {
+    return {
+      hasAssignedAccounts: true,
+      receiverMatched: true,
+      ambiguous: false,
+      matchedAccountId: snapshot.id,
+      matchedAccountNumber: snapshot.accountNumber,
+      matchedAccountName: snapshot.accountName,
+      expectedAmount,
+      verifiedAmount,
+      verifiedCurrency,
+      currencyMatched,
+      amountMatched: false,
+      canMakeDeposit: false,
+      settlementAccountMatch: matchInfo,
+      message:
+        verifiedAmount !== null && expectedAmount !== null
+          ? `Receiving account confirmed (${snapshot.accountNumber}), but verified amount (${verifiedAmount.toFixed(2)} ETB) does not match your entered deposit amount (${expectedAmount.toFixed(2)} ETB).`
+          : 'Receiving account confirmed, but Verify.ET did not provide a valid verified ETB amount.',
+    };
+  }
+
+  return {
+    hasAssignedAccounts: true,
+    receiverMatched: true,
+    ambiguous: false,
+    matchedAccountId: snapshot.id,
+    matchedAccountNumber: snapshot.accountNumber,
+    matchedAccountName: snapshot.accountName,
+    expectedAmount,
+    verifiedAmount,
+    verifiedCurrency,
+    currencyMatched: true,
+    amountMatched: true,
+    canMakeDeposit: true,
+    settlementAccountMatch: matchInfo,
+    message: 'Valid transaction — make deposit',
+  };
+}
+
+function validateDepositAmountInput(rawAmount: unknown): {
+  valid: boolean;
+  amount?: number;
+  error?: string;
+} {
+  if (rawAmount === undefined || rawAmount === null || rawAmount === '') {
+    return { valid: false, error: 'Please enter the deposit amount before verifying.' };
+  }
+  const num = typeof rawAmount === 'number' ? rawAmount : Number(String(rawAmount).trim());
+  if (!Number.isFinite(num) || num <= 0) {
+    return { valid: false, error: 'Deposit amount must be a valid positive number.' };
+  }
+  if (num > 10000000) {
+    return { valid: false, error: 'Deposit amount exceeds the maximum allowed limit.' };
+  }
+  return { valid: true, amount: Math.round(num * 100) / 100 };
+}
+
+function getAuthenticatedSessionUser(req: Request): User | null {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) return null;
+  return syncUserBalanceFromDb(session.user.id) || (session.user as User);
+}
+
+function getSafeVerifyEtBaseUrl(): string {
+  const raw = (process.env.VERIFY_ET_BASE_URL || 'https://verify.et').trim();
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'verify.et' || parsed.hostname.endsWith('.verify.et'))
+    ) {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall back to official Verify.ET production origin
+  }
+  return 'https://verify.et';
+}
+
+function isUrlLikeInput(trimmed: string): boolean {
+  const lower = trimmed.toLowerCase();
+  return lower.startsWith('http://') || lower.startsWith('https://');
+}
+
+function validateVerifyEtRequest(
+  rawMethod: unknown,
+  rawReference: unknown
+): {
+  valid: boolean;
+  error?: string;
+  method?: VerifyEtMethod;
+  reference?: string;
+  inputType?: 'url' | 'reference';
+} {
+  if (rawMethod !== 'telebirr' && rawMethod !== 'cbe') {
+    return { valid: false, error: 'Payment method must be either telebirr or cbe.' };
+  }
+
+  if (typeof rawReference !== 'string') {
+    return { valid: false, error: 'Transaction or reference number is required.' };
+  }
+
+  // Trim accidental outer whitespace while preserving exact case-sensitive token characters
+  const trimmedRef = rawReference.trim();
+  if (!trimmedRef) {
+    return { valid: false, error: 'Please enter a transaction or reference number.' };
+  }
+
+  if (trimmedRef.length > 500) {
+    return { valid: false, error: 'Transaction or reference number is too long.' };
+  }
+
+  const isUrl = isUrlLikeInput(trimmedRef);
+
+  if (rawMethod === 'telebirr') {
+    if (isUrl) {
+      try {
+        const parsedUrl = new URL(trimmedRef);
+        const host = parsedUrl.hostname.toLowerCase();
+        if (
+          (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+          (host !== 'ethiotelecom.et' && !host.endsWith('.ethiotelecom.et'))
+        ) {
+          return {
+            valid: false,
+            error: 'Telebirr receipt links must be valid ethiotelecom.et receipt URLs.',
+          };
+        }
+        return { valid: true, method: 'telebirr', reference: trimmedRef, inputType: 'url' };
+      } catch {
+        return { valid: false, error: 'Invalid Telebirr receipt URL format.' };
+      }
+    }
+
+    if (!/^[A-Za-z0-9_.-]{4,128}$/.test(trimmedRef)) {
+      return {
+        valid: false,
+        error:
+          'Invalid Telebirr transaction number. Enter a transaction number (4–128 characters, no spaces) or a full Telebirr receipt URL.',
+      };
+    }
+    return { valid: true, method: 'telebirr', reference: trimmedRef, inputType: 'reference' };
+  }
+
+  // CBE accepts either a receipt URL (e.g. https://apps.cbe.com.et:100/?id=... or https://mbreciept.cbe.com.et/...) or a Receipt ID / FT reference
+  if (isUrl) {
+    try {
+      const parsedUrl = new URL(trimmedRef);
+      const host = parsedUrl.hostname.toLowerCase();
+      if (
+        (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') ||
+        (host !== 'cbe.com.et' && !host.endsWith('.cbe.com.et'))
+      ) {
+        return {
+          valid: false,
+          error: 'CBE receipt links must be valid URLs from cbe.com.et.',
+        };
+      }
+      return { valid: true, method: 'cbe', reference: trimmedRef, inputType: 'url' };
+    } catch {
+      return { valid: false, error: 'Invalid CBE receipt link format.' };
+    }
+  }
+
+  if (!/^[A-Za-z0-9_./+=:-]{4,160}$/.test(trimmedRef)) {
+    return {
+      valid: false,
+      error:
+        'Invalid CBE Receipt ID or reference number. Enter a valid Receipt ID (no spaces) or a full cbe.com.et receipt URL.',
+    };
+  }
+
+  return {
+    valid: true,
+    method: 'cbe',
+    reference: trimmedRef,
+    inputType: 'reference',
+  };
+}
+
+function extractVerifyEtErrorMessage(
+  body: Record<string, unknown> | undefined
+): string | null {
+  if (!body || typeof body !== 'object') return null;
+  const dataObj =
+    body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+      ? (body.data as Record<string, unknown>)
+      : undefined;
+  const resultObj =
+    dataObj?.result && typeof dataObj.result === 'object' && !Array.isArray(dataObj.result)
+      ? (dataObj.result as Record<string, unknown>)
+      : undefined;
+  const bodyErrObj =
+    body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : undefined;
+  const dataErrObj =
+    dataObj?.error && typeof dataObj.error === 'object' && !Array.isArray(dataObj.error)
+      ? (dataObj.error as Record<string, unknown>)
+      : undefined;
+  const resultErrObj =
+    resultObj?.error && typeof resultObj.error === 'object' && !Array.isArray(resultObj.error)
+      ? (resultObj.error as Record<string, unknown>)
+      : undefined;
+
+  return pickFirstString(
+    dataErrObj?.message,
+    bodyErrObj?.message,
+    resultErrObj?.message,
+    dataObj?.errorMessage,
+    resultObj?.errorMessage,
+    body.errorMessage,
+    typeof body.error === 'string' ? body.error : null,
+    typeof dataObj?.error === 'string' ? dataObj.error : null,
+    dataObj?.message,
+    resultObj?.message,
+    body.message
+  );
+}
+
+function maskSensitiveLogAccount(val: unknown): string | null {
+  if (typeof val !== 'string' && typeof val !== 'number') return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  if (s.length <= 4) return '****';
+  return `****${s.slice(-4)}`;
+}
+
+function sanitizeVerifyEtPayloadForLog(body: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!body || typeof body !== 'object') return {};
+  const dataObj =
+    body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+      ? (body.data as Record<string, unknown>)
+      : undefined;
+  const resultObj =
+    dataObj?.result && typeof dataObj.result === 'object' && !Array.isArray(dataObj.result)
+      ? (dataObj.result as Record<string, unknown>)
+      : undefined;
+  const linksObj =
+    body.links && typeof body.links === 'object' && !Array.isArray(body.links)
+      ? (body.links as Record<string, unknown>)
+      : undefined;
+  const rawMatch =
+    (resultObj?.settlementAccountMatch &&
+    typeof resultObj.settlementAccountMatch === 'object' &&
+    !Array.isArray(resultObj.settlementAccountMatch)
+      ? (resultObj.settlementAccountMatch as Record<string, unknown>)
+      : undefined) ||
+    (dataObj?.settlementAccountMatch &&
+    typeof dataObj.settlementAccountMatch === 'object' &&
+    !Array.isArray(dataObj.settlementAccountMatch)
+      ? (dataObj.settlementAccountMatch as Record<string, unknown>)
+      : undefined);
+
+  const dataErrObj =
+    dataObj?.error && typeof dataObj.error === 'object' && !Array.isArray(dataObj.error)
+      ? (dataObj.error as Record<string, unknown>)
+      : undefined;
+  const bodyErrObj =
+    body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+      ? (body.error as Record<string, unknown>)
+      : undefined;
+
+  return {
+    success: body.success,
+    requestId: pickFirstString(body.requestId, dataObj?.requestId, dataObj?.id) || undefined,
+    bank: pickFirstString(dataObj?.bank, resultObj?.bank, body.bank) || undefined,
+    processingStatus: dataObj?.processingStatus ?? body.processingStatus,
+    status: dataObj?.status ?? body.status,
+    verified: dataObj?.verified ?? resultObj?.verified,
+    providerOutcomeCode: pickFirstString(dataErrObj?.code, bodyErrObj?.code) || undefined,
+    providerOutcomeRetryable:
+      typeof dataErrObj?.retryable === 'boolean'
+        ? dataErrObj.retryable
+        : typeof bodyErrObj?.retryable === 'boolean'
+        ? bodyErrObj.retryable
+        : undefined,
+    providerOutcomeDetail:
+      pickFirstString(
+        dataErrObj?.message,
+        dataObj?.errorMessage,
+        bodyErrObj?.message,
+        body.errorMessage,
+        typeof body.error === 'string' ? body.error : null,
+        typeof dataObj?.error === 'string' ? dataObj.error : null
+      ) || undefined,
+    message: dataObj?.message ?? body.message,
+    queuedAt: dataObj?.queuedAt,
+    startedAt: dataObj?.startedAt,
+    completedAt: dataObj?.completedAt,
+    links: linksObj
+      ? {
+          pollAfterMs: linksObj.pollAfterMs,
+        }
+      : undefined,
+    settlementAccountMatch: rawMatch
+      ? {
+          matched: rawMatch.matched,
+          ambiguous: rawMatch.ambiguous,
+          matchType: rawMatch.matchType,
+          matchConfidence: rawMatch.matchConfidence,
+          source: rawMatch.source,
+          reason: rawMatch.reason,
+          receiverAccount: maskSensitiveLogAccount(rawMatch.receiverAccount),
+          matchedSettlementAccount: maskSensitiveLogAccount(rawMatch.matchedSettlementAccount),
+        }
+      : undefined,
+    resultSummary: resultObj
+      ? {
+          status: resultObj.status ?? resultObj.transactionStatus,
+          verified: resultObj.verified,
+          amount: resultObj.amount ?? resultObj.settledAmount ?? resultObj.totalPaidAmount,
+          currency: resultObj.currency,
+          transactionDate: resultObj.transactionDate ?? resultObj.paymentDate,
+          hasSenderAccount: Boolean(
+            resultObj.payerTelebirrNo ||
+              resultObj.senderAccount ||
+              resultObj.payerAccount
+          ),
+          receiverAccount: maskSensitiveLogAccount(
+            resultObj.creditedPartyAccountNo ??
+              resultObj.receiverAccount ??
+              resultObj.receiverAccountNumber ??
+              resultObj.toAccount
+          ),
+        }
+      : undefined,
+  };
+}
+
+function logVerifyEtDiagnostic(
+  stage: string,
+  httpStatus: number,
+  requestId: string | undefined,
+  body: Record<string, unknown> | undefined
+) {
+  if (isProd) return;
+  console.log(
+    `[Verify.ET Diagnostic] ${stage} (HTTP ${httpStatus})`,
+    JSON.stringify({
+      requestId: requestId || undefined,
+      ...sanitizeVerifyEtPayloadForLog(body),
+    })
+  );
+}
+
+function pickFirstString(...candidates: unknown[]): string | null {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+    if (c && typeof c === 'object') {
+      const obj = c as Record<string, unknown>;
+      if (typeof obj.name === 'string' && obj.name.trim().length > 0) {
+        return obj.name.trim();
+      }
+      if (typeof obj.fullName === 'string' && obj.fullName.trim().length > 0) {
+        return obj.fullName.trim();
+      }
+    }
+  }
+  return null;
+}
+
+function pickNestedAccount(candidate: unknown): string | null {
+  if (!candidate || typeof candidate !== 'object') return null;
+  const obj = candidate as Record<string, unknown>;
+  for (const nestedKey of [
+    'accountNumber',
+    'accountNo',
+    'account',
+    'maskedAccount',
+    'maskedAccountNumber',
+    'accountMasked',
+    'walletNumber',
+    'wallet',
+    'phone',
+    'phoneNumber',
+    'msisdn',
+    'number',
+  ]) {
+    const val = obj[nestedKey];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val);
+    }
+  }
+  return null;
+}
+
+function pickFirstAccount(...candidates: unknown[]): string | null {
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+    if (typeof c === 'number' && Number.isFinite(c)) {
+      return String(c);
+    }
+    const nested = pickNestedAccount(c);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function pickAmount(...candidates: unknown[]): number | string | null {
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c)) {
+      return c;
+    }
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
+    }
+  }
+  return null;
+}
+
+function extractSettlementAccountMatch(
+  rawBody: Record<string, unknown>,
+  rawData: Record<string, unknown>,
+  result: Record<string, unknown>
+): VerifyEtSettlementAccountMatch | null {
+  const candidate =
+    (result.settlementAccountMatch &&
+    typeof result.settlementAccountMatch === 'object' &&
+    !Array.isArray(result.settlementAccountMatch)
+      ? (result.settlementAccountMatch as Record<string, unknown>)
+      : null) ||
+    (rawData.settlementAccountMatch &&
+    typeof rawData.settlementAccountMatch === 'object' &&
+    !Array.isArray(rawData.settlementAccountMatch)
+      ? (rawData.settlementAccountMatch as Record<string, unknown>)
+      : null) ||
+    (rawBody.settlementAccountMatch &&
+    typeof rawBody.settlementAccountMatch === 'object' &&
+    !Array.isArray(rawBody.settlementAccountMatch)
+      ? (rawBody.settlementAccountMatch as Record<string, unknown>)
+      : null);
+
+  if (!candidate) return null;
+
+  return {
+    matched: candidate.matched === true,
+    ambiguous:
+      typeof candidate.ambiguous === 'boolean' ? candidate.ambiguous : true,
+    matchType: pickFirstString(candidate.matchType),
+    matchConfidence: pickFirstString(candidate.matchConfidence, candidate.confidence),
+    source: pickFirstString(candidate.source),
+    reason: pickFirstString(candidate.reason, candidate.message),
+    receiverAccount: pickFirstAccount(
+      candidate.receiverAccount,
+      candidate.receiverAccountNumber,
+      candidate.maskedReceiverAccount
+    ),
+    matchedSettlementAccount: pickFirstAccount(
+      candidate.matchedSettlementAccount,
+      candidate.settlementAccount
+    ),
+  };
+}
+
+function normalizeVerifyEtPayload(
+  rawBody: Record<string, unknown>,
+  _fallbackReference?: string
+): {
+  state: 'pending' | 'verified' | 'failed';
+  requestId?: string;
+  pollAfterMs: number;
+  processingStatus?: string;
+  transactionStatus?: string | null;
+  failureCategory?: 'not_found' | 'transaction_failed';
+  errorCode?: string;
+  retryable?: boolean;
+  message?: string;
+  provider?: VerifyEtMethod;
+  transaction: VerifyEtNormalizedDetails | null;
+  settlementAccountMatch: VerifyEtSettlementAccountMatch | null;
+} {
+  const rawData =
+    rawBody.data && typeof rawBody.data === 'object' && !Array.isArray(rawBody.data)
+      ? (rawBody.data as Record<string, unknown>)
+      : rawBody.verification && typeof rawBody.verification === 'object' && !Array.isArray(rawBody.verification)
+      ? (rawBody.verification as Record<string, unknown>)
+      : rawBody;
+
+  const result =
+    rawData.result && typeof rawData.result === 'object' && !Array.isArray(rawData.result)
+      ? (rawData.result as Record<string, unknown>)
+      : rawData.transaction && typeof rawData.transaction === 'object' && !Array.isArray(rawData.transaction)
+      ? (rawData.transaction as Record<string, unknown>)
+      : rawData;
+
+  const links =
+    rawBody.links && typeof rawBody.links === 'object'
+      ? (rawBody.links as Record<string, unknown>)
+      : undefined;
+
+  const requestId =
+    pickFirstString(rawBody.requestId, rawData.requestId, rawData.id) || undefined;
+  const rawPollAfter =
+    typeof links?.pollAfterMs === 'number' && Number.isFinite(links.pollAfterMs)
+      ? links.pollAfterMs
+      : typeof rawData.pollAfterMs === 'number' && Number.isFinite(rawData.pollAfterMs)
+      ? rawData.pollAfterMs
+      : undefined;
+  const pollAfterMs =
+    rawPollAfter !== undefined ? Math.max(500, Math.min(15000, rawPollAfter)) : 1500;
+
+  const bankRaw = (pickFirstString(rawData.bank, result.bank, rawBody.bank) || '').toLowerCase();
+  const provider: VerifyEtMethod | undefined =
+    bankRaw === 'telebirr' || bankRaw === 'cbe' ? bankRaw : undefined;
+
+  const processingStatus =
+    (pickFirstString(rawData.processingStatus, rawBody.processingStatus) || '').toLowerCase() ||
+    undefined;
+  const txStatusRaw = pickFirstString(
+    result.transactionStatus,
+    result.status,
+    rawData.status,
+    rawData.transactionStatus,
+    result.paymentStatus,
+    rawData.paymentStatus,
+    result.state,
+    rawData.state
+  );
+  const txStatusLower = (txStatusRaw || '').toLowerCase();
+
+  const verifiedExplicit =
+    typeof result.verified === 'boolean'
+      ? result.verified
+      : typeof rawData.verified === 'boolean'
+      ? rawData.verified
+      : undefined;
+
+  const senderName = pickFirstString(
+    result.senderName,
+    result.payerName,
+    result.payer,
+    result.sender,
+    result.fromName,
+    result.from,
+    result.customerName,
+    rawData.senderName,
+    rawData.payerName,
+    rawData.payer,
+    rawData.sender,
+    rawData.fromName,
+    rawData.from
+  );
+  const senderAccount = pickFirstAccount(
+    result.payerTelebirrNo,
+    result.senderAccount,
+    result.senderAccountNumber,
+    result.senderAccountNo,
+    result.payerAccount,
+    result.payerAccountNumber,
+    result.payerAccountNo,
+    result.senderWallet,
+    result.senderPhone,
+    result.payerPhone,
+    result.fromAccount,
+    result.debitAccount,
+    pickNestedAccount(result.payer),
+    pickNestedAccount(result.sender),
+    rawData.payerTelebirrNo,
+    rawData.senderAccount,
+    rawData.senderAccountNumber,
+    rawData.payerAccount,
+    rawData.payerAccountNumber,
+    rawData.senderPhone,
+    rawData.payerPhone,
+    rawData.fromAccount,
+    pickNestedAccount(rawData.payer),
+    pickNestedAccount(rawData.sender)
+  );
+  const receiverName = pickFirstString(
+    result.receiverName,
+    result.receiver,
+    result.recipientName,
+    result.recipient,
+    result.creditedPartyName,
+    result.toName,
+    result.to,
+    result.merchantName,
+    rawData.receiverName,
+    rawData.receiver,
+    rawData.recipientName,
+    rawData.recipient,
+    rawData.creditedPartyName,
+    rawData.merchantName
+  );
+  const settlementAccountMatch = extractSettlementAccountMatch(
+    rawBody,
+    rawData,
+    result
   );
 
-  // Synchronize player balance in memory if credited and persist deposit/wallet state
-  if (result.wallet) {
-    auth.user.balance = result.wallet.availableBalance;
+  const receiverAccount = pickFirstAccount(
+    result.creditedPartyAccountNo,
+    result.creditedAccount,
+    result.creditedAccountNo,
+    result.creditedAccountNumber,
+    result.destinationAccount,
+    result.destinationAccountNumber,
+    result.receiverAccount,
+    result.receiverAccountNumber,
+    result.receiverAccountNo,
+    result.receiverAccountMasked,
+    result.recipientAccount,
+    result.recipientAccountNumber,
+    result.recipientAccountNo,
+    result.receiverWallet,
+    result.receiverPhone,
+    result.recipientPhone,
+    result.merchantAccount,
+    result.toAccount,
+    result.creditAccount,
+    pickNestedAccount(result.receiver),
+    pickNestedAccount(result.recipient),
+    rawData.creditedPartyAccountNo,
+    rawData.creditedAccount,
+    rawData.creditedAccountNo,
+    rawData.destinationAccount,
+    rawData.receiverAccount,
+    rawData.receiverAccountNumber,
+    rawData.receiverAccountMasked,
+    rawData.recipientAccount,
+    rawData.recipientAccountNumber,
+    rawData.receiverPhone,
+    rawData.toAccount,
+    pickNestedAccount(rawData.receiver),
+    pickNestedAccount(rawData.recipient),
+    rawBody.creditedPartyAccountNo,
+    rawBody.receiverAccount,
+    rawBody.receiverAccountNumber,
+    rawBody.recipientAccount,
+    rawBody.toAccount,
+    settlementAccountMatch?.receiverAccount,
+    settlementAccountMatch?.matched && !settlementAccountMatch?.ambiguous
+      ? settlementAccountMatch.matchedSettlementAccount
+      : null
+  );
+  const transactionDate = pickFirstString(
+    result.transactionDate,
+    result.paymentDate,
+    result.dateTime,
+    result.date,
+    result.paidAt,
+    result.completedAt,
+    result.timestamp,
+    rawData.transactionDate,
+    rawData.paymentDate,
+    rawData.dateTime,
+    rawData.date,
+    rawData.paidAt
+  );
+  const amount = pickAmount(
+    result.amount,
+    result.settledAmount,
+    result.transferredAmount,
+    result.totalPaidAmount,
+    result.totalAmount,
+    result.transactionAmount,
+    rawData.amount,
+    rawData.settledAmount,
+    rawData.totalAmount,
+    rawData.transactionAmount
+  );
+  const currency = pickFirstString(result.currency, rawData.currency);
+  const referenceNumber = pickFirstString(
+    result.reference,
+    result.referenceNumber,
+    result.transactionNumber,
+    result.transactionId,
+    result.receiptNumber,
+    result.receiptNo,
+    result.refNo,
+    result.txId,
+    rawData.reference,
+    rawData.referenceNumber,
+    rawData.transactionNumber,
+    rawData.transactionId,
+    rawData.receiptNumber
+  );
+
+  const hasTransactionDetails = Boolean(
+    senderName ||
+      senderAccount ||
+      receiverName ||
+      receiverAccount ||
+      amount !== null ||
+      transactionDate ||
+      txStatusRaw
+  );
+
+  let state: 'pending' | 'verified' | 'failed' = 'failed';
+  let failureCategory: 'not_found' | 'transaction_failed' | undefined;
+
+  // 1. Official Verify.ET lifecycle check via processingStatus first:
+  // Continue while queued/running (even on HTTP 200 with verified: false)
+  if (
+    processingStatus === 'queued' ||
+    processingStatus === 'running' ||
+    processingStatus === 'pending' ||
+    processingStatus === 'processing'
+  ) {
+    state = 'pending';
+  } else if (processingStatus === 'failed') {
+    state = 'failed';
+    failureCategory = txStatusLower === 'not_found' ? 'not_found' : 'transaction_failed';
+  } else if (processingStatus === 'completed') {
+    if (txStatusLower === 'not_found') {
+      state = 'failed';
+      failureCategory = 'not_found';
+    } else if (
+      txStatusLower === 'failed' ||
+      txStatusLower === 'rejected' ||
+      txStatusLower === 'cancelled' ||
+      txStatusLower === 'invalid' ||
+      verifiedExplicit === false ||
+      rawBody.success === false
+    ) {
+      state = 'failed';
+      failureCategory = 'transaction_failed';
+    } else if (
+      verifiedExplicit === true &&
+      (txStatusLower === 'success' ||
+        txStatusLower === 'completed' ||
+        txStatusLower === 'verified' ||
+        txStatusLower === 'paid' ||
+        !txStatusLower)
+    ) {
+      state = 'verified';
+    } else if (hasTransactionDetails && txStatusLower === 'success') {
+      state = 'verified';
+    } else {
+      state = 'failed';
+      failureCategory = 'transaction_failed';
+    }
+  } else {
+    // Fallback when processingStatus is absent (e.g. legacy/immediate payload)
+    if (
+      txStatusLower === 'pending' ||
+      txStatusLower === 'processing' ||
+      txStatusLower === 'queued' ||
+      txStatusLower === 'running'
+    ) {
+      state = 'pending';
+    } else if (txStatusLower === 'not_found') {
+      state = 'failed';
+      failureCategory = 'not_found';
+    } else if (
+      txStatusLower === 'failed' ||
+      txStatusLower === 'rejected' ||
+      txStatusLower === 'cancelled' ||
+      txStatusLower === 'invalid' ||
+      rawBody.success === false ||
+      verifiedExplicit === false
+    ) {
+      state = 'failed';
+      failureCategory = 'transaction_failed';
+    } else if (
+      verifiedExplicit === true ||
+      txStatusLower === 'completed' ||
+      txStatusLower === 'verified' ||
+      txStatusLower === 'success' ||
+      txStatusLower === 'paid' ||
+      (rawBody.success === true && hasTransactionDetails)
+    ) {
+      state = 'verified';
+    } else if (rawBody.success === true && requestId) {
+      state = 'pending';
+    } else {
+      state = 'failed';
+      failureCategory = 'transaction_failed';
+    }
   }
+
+  const dataErrorObj =
+    rawData.error && typeof rawData.error === 'object'
+      ? (rawData.error as Record<string, unknown>)
+      : undefined;
+  const rawErrorObj =
+    rawBody.error && typeof rawBody.error === 'object'
+      ? (rawBody.error as Record<string, unknown>)
+      : undefined;
+
+  const errorCode =
+    pickFirstString(
+      dataErrorObj?.code,
+      rawErrorObj?.code,
+      rawData.errorCode,
+      rawBody.code
+    ) || undefined;
+  const retryable =
+    typeof dataErrorObj?.retryable === 'boolean'
+      ? dataErrorObj.retryable
+      : typeof rawErrorObj?.retryable === 'boolean'
+      ? rawErrorObj.retryable
+      : undefined;
+
+  const errorText = pickFirstString(
+    dataErrorObj?.message,
+    rawData.errorMessage,
+    result.errorMessage,
+    rawErrorObj?.message,
+    typeof rawBody.error === 'string' ? rawBody.error : null,
+    typeof rawData.error === 'string' ? rawData.error : null
+  );
+
+  let message: string | undefined;
+  if (state === 'failed') {
+    message =
+      errorText ||
+      pickFirstString(result.message, rawData.message, rawBody.message) ||
+      (failureCategory === 'not_found'
+        ? 'Transaction was not found on the provider. Please verify the reference number and try again.'
+        : 'Transaction verification failed.');
+  } else if (state === 'pending') {
+    message =
+      pickFirstString(rawBody.message, rawData.message, result.message) ||
+      (processingStatus === 'running'
+        ? 'Verify.ET is currently verifying the transaction with the provider...'
+        : 'Verification request is queued on Verify.ET...');
+  } else {
+    message = pickFirstString(rawBody.message, rawData.message, result.message) || undefined;
+  }
+
+  return {
+    state,
+    requestId,
+    pollAfterMs,
+    processingStatus,
+    transactionStatus: txStatusRaw,
+    failureCategory,
+    errorCode,
+    retryable,
+    message,
+    provider,
+    settlementAccountMatch,
+    transaction:
+      state === 'verified' && hasTransactionDetails
+        ? {
+            status: txStatusRaw,
+            senderName,
+            senderAccount,
+            receiverName,
+            receiverAccount,
+            transactionDate,
+            amount,
+            currency,
+            referenceNumber,
+          }
+        : null,
+  };
+}
+
+async function fetchVerifyEtJson(
+  url: string,
+  options: RequestInit
+): Promise<{ ok: boolean; status: number; body: Record<string, unknown> }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = { message: text || `HTTP ${response.status}` };
+    }
+    return { ok: response.ok, status: response.status, body: parsed };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getEnabledPlayerPaymentMethods() {
+  const settings = adminWalletService.getPaymentSettings();
+  if (!settings.depositsEnabled) {
+    return [];
+  }
+  const methods: Array<{
+    method: VerifyEtMethod;
+    enabled: boolean;
+    accounts: ReceivingAccountConfig[];
+  }> = [];
+
+  for (const method of ['telebirr', 'cbe'] as const) {
+    const enabledInSettings = method === 'telebirr' ? settings.telebirrEnabled : settings.cbeEnabled;
+    if (!enabledInSettings || !paymentMethodSettings[method]?.enabled) continue;
+    const activeAccounts = receivingAccounts.filter(
+      (acc) => acc.method === method && acc.isActive
+    );
+    if (activeAccounts.length === 0) continue;
+    methods.push({
+      method,
+      enabled: true,
+      accounts: activeAccounts.map((acc) => ({
+        id: acc.id,
+        method: acc.method,
+        accountNumber: acc.accountNumber,
+        accountName: acc.accountName,
+        isActive: acc.isActive,
+        createdAt: acc.createdAt,
+      })),
+    });
+  }
+
+  return methods;
+}
+
+// GET /api/verify-et/payment-methods - Enabled & properly configured methods for authenticated players
+app.get('/api/verify-et/payment-methods', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to view available payment methods.' });
+  }
+  res.json({ methods: getEnabledPlayerPaymentMethods() });
+});
+
+// GET /api/verify-et/receiving-accounts - Active receiving numbers for enabled methods (authenticated players only)
+app.get('/api/verify-et/receiving-accounts', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to view assigned receiving accounts.' });
+  }
+  const active = getEnabledPlayerPaymentMethods().flatMap((m) => m.accounts);
+  res.json({ accounts: active });
+});
+
+// Admin Payment Settings API (Strictly Admin role only)
+app.get('/api/admin/payment-settings', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+  res.json({
+    methods: paymentMethodSettings,
+    accounts: receivingAccounts,
+  });
+});
+
+app.patch('/api/admin/payment-settings/methods/:method', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+
+  const methodParam = req.params.method;
+  if (methodParam !== 'telebirr' && methodParam !== 'cbe') {
+    return res.status(400).json({ error: 'Payment method must be telebirr or cbe.' });
+  }
+  if (typeof req.body?.enabled !== 'boolean') {
+    return res.status(400).json({ error: 'Boolean enabled flag is required.' });
+  }
+
+  const prevEnabled = paymentMethodSettings[methodParam].enabled;
+  paymentMethodSettings[methodParam] = {
+    enabled: req.body.enabled,
+    updatedAt: Date.now(),
+  };
+
+  adminWalletService.savePaymentSettings(
+    {
+      ...(methodParam === 'telebirr' ? { telebirrEnabled: req.body.enabled } : { cbeEnabled: req.body.enabled }),
+      reason:
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim()
+          : `${methodParam.toUpperCase()} payment method ${req.body.enabled ? 'enabled' : 'disabled'} by admin`,
+    },
+    { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' }
+  );
+
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    auth.caller!.role,
+    req.body.enabled ? 'PAYMENT_METHOD_ENABLED' : 'PAYMENT_METHOD_DISABLED',
+    'settings',
+    methodParam,
+    `${methodParam.toUpperCase()} payment method changed from ${prevEnabled ? 'enabled' : 'disabled'} to ${req.body.enabled ? 'enabled' : 'disabled'}.`,
+    req.body.enabled ? 'info' : 'warning'
+  );
   saveStateToDisk();
 
-  if (result.deposit) {
-    broadcastEvent('DEPOSIT_UPDATED', {
-      userId,
-      deposit: result.deposit,
-      statusCode: result.statusCode,
-    });
-  }
-
-  if (result.success && result.wallet) {
-    broadcastEvent('WALLET_UPDATED', {
-      userId,
-      wallet: result.wallet,
-      transaction: result.transaction,
-      deposit: result.deposit,
-    });
-  }
-
-  return res.status(result.httpStatus || (result.success ? 200 : 400)).json(result);
+  res.json({
+    success: true,
+    methods: paymentMethodSettings,
+    accounts: receivingAccounts,
+  });
 });
 
-// Get / poll a specific deposit status (supports ?poll=true for HTTP 202 queued Verify.et verifications)
-app.get('/api/wallet/deposits/:id', async (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
+function handleCreateReceivingAccount(req: Request, res: Response) {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
   }
 
-  const shouldPoll = req.query.poll === 'true';
-  const result = shouldPoll
-    ? await WalletLedgerService.pollDepositStatus(req.params.id, auth.user.id, auth.user.role === 'admin')
-    : (() => {
-        const dep = WalletLedgerService.getDepositById(req.params.id);
-        if (!dep) {
-          return { success: false, httpStatus: 404, statusCode: 'TRANSACTION_NOT_FOUND', message: 'Deposit not found.' };
-        }
-        if (dep.userId !== auth.user.id && auth.user.role !== 'admin') {
-          return { success: false, httpStatus: 403, statusCode: 'VERIFICATION_FAILED', message: 'Access denied.' };
-        }
-        return {
-          success: dep.status === 'VERIFIED' || dep.status === 'PENDING',
-          httpStatus: 200,
-          statusCode: dep.status === 'VERIFIED' ? 'DEPOSIT_SUCCESSFUL' : 'PENDING_VERIFICATION',
-          message: dep.statusMessage || dep.status,
-          deposit: dep,
-          wallet: dep.status === 'VERIFIED' ? WalletLedgerService.getWallet(dep.userId) : undefined,
-        };
-      })();
-
-  if (result.wallet) {
-    const owner = users.get(result.wallet.userId);
-    if (owner) {
-      owner.balance = result.wallet.availableBalance;
-    }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      deposit: result.deposit,
-    });
-  }
-  if (result.deposit) {
-    saveStateToDisk();
-    broadcastEvent('DEPOSIT_UPDATED', {
-      userId: result.deposit.userId,
-      deposit: result.deposit,
-      statusCode: result.statusCode,
-    });
-  }
-
-  return res.status(result.httpStatus || 200).json(result);
-});
-
-// Verify.et asynchronous webhook callback (HMAC-SHA256 verified over raw body + duplicate eventId protection)
-app.post('/api/webhooks/verify-et', async (req: Request, res: Response) => {
-  const rawBody = Buffer.isBuffer(req.body)
-    ? req.body.toString('utf8')
-    : typeof req.body === 'string'
-    ? req.body
-    : JSON.stringify(req.body || {});
-
-  const result = await WalletLedgerService.handleWebhookDelivery(
-    'verify_et',
-    rawBody,
-    req.headers as Record<string, string | string[] | undefined>
+  const validation = validateReceivingAccountInput(
+    req.body?.method,
+    req.body?.accountNumber,
+    req.body?.accountName
   );
-
-  if (!result.ok) {
-    return res.status(result.httpStatus).json({ success: false, error: result.error });
+  if (
+    !validation.valid ||
+    !validation.method ||
+    !validation.accountNumber ||
+    !validation.accountName
+  ) {
+    return res.status(400).json({ error: validation.error || 'Invalid receiving account.' });
   }
 
-  if (result.deposit) {
-    if (result.wallet) {
-      const owner = users.get(result.wallet.userId);
-      if (owner) {
-        owner.balance = result.wallet.availableBalance;
-      }
-      broadcastEvent('WALLET_UPDATED', {
-        userId: result.wallet.userId,
-        wallet: result.wallet,
-        transaction: result.transaction,
-        deposit: result.deposit,
+  const newKey = canonicalAccountKey(validation.method, validation.accountNumber);
+  const duplicate = receivingAccounts.some(
+    (acc) =>
+      acc.method === validation.method &&
+      canonicalAccountKey(acc.method, acc.accountNumber) === newKey
+  );
+  if (duplicate) {
+    return res.status(409).json({
+      error: `This ${validation.method === 'telebirr' ? 'Telebirr' : 'CBE'} receiving number already exists.`,
+    });
+  }
+
+  const newAccount: ReceivingAccountConfig = {
+    id: `recv-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+    method: validation.method,
+    accountNumber: validation.accountNumber,
+    accountName: validation.accountName,
+    isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true,
+    createdAt: Date.now(),
+  };
+
+  receivingAccounts.unshift(newAccount);
+  syncReceivingAccountToSqlite(newAccount, true);
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    auth.caller!.role,
+    'PAYMENT_ACCOUNT_ADDED',
+    'settings',
+    newAccount.id,
+    `Added ${newAccount.method.toUpperCase()} receiving account ${newAccount.accountNumber} (${newAccount.accountName})`,
+    'info'
+  );
+  saveStateToDisk();
+
+  return res.status(201).json({
+    success: true,
+    account: newAccount,
+    methods: paymentMethodSettings,
+    accounts: receivingAccounts,
+  });
+}
+
+function handleUpdateReceivingAccount(req: Request, res: Response) {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+
+  const targetId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+  const target = receivingAccounts.find((acc) => acc.id === targetId);
+  if (!target) {
+    return res.status(404).json({ error: 'Receiving account not found.' });
+  }
+
+  const prevNumber = target.accountNumber;
+  const prevName = target.accountName;
+  const prevActive = target.isActive;
+
+  if (req.body?.accountNumber !== undefined || req.body?.accountName !== undefined) {
+    const nextNumber =
+      req.body?.accountNumber !== undefined ? req.body.accountNumber : target.accountNumber;
+    const nextName =
+      req.body?.accountName !== undefined ? req.body.accountName : target.accountName;
+    const validation = validateReceivingAccountInput(target.method, nextNumber, nextName);
+    if (!validation.valid || !validation.accountNumber || !validation.accountName) {
+      return res.status(400).json({ error: validation.error || 'Invalid receiving account.' });
+    }
+    const nextKey = canonicalAccountKey(target.method, validation.accountNumber);
+    const duplicate = receivingAccounts.some(
+      (acc) =>
+        acc.id !== target.id &&
+        acc.method === target.method &&
+        canonicalAccountKey(acc.method, acc.accountNumber) === nextKey
+    );
+    if (duplicate) {
+      return res.status(409).json({
+        error: `Another ${target.method === 'telebirr' ? 'Telebirr' : 'CBE'} entry already uses this number.`,
       });
     }
-    saveStateToDisk();
-    broadcastEvent('DEPOSIT_UPDATED', {
-      userId: result.deposit.userId,
-      deposit: result.deposit,
-    });
-  } else {
-    saveStateToDisk();
+    target.accountNumber = validation.accountNumber;
+    target.accountName = validation.accountName;
   }
 
-  return res.status(result.httpStatus || 204).send();
+  if (typeof req.body?.isActive === 'boolean') {
+    target.isActive = req.body.isActive;
+  }
+  target.updatedAt = Date.now();
+  syncReceivingAccountToSqlite(target, true);
+
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    auth.caller!.role,
+    'PAYMENT_ACCOUNT_UPDATED',
+    'settings',
+    target.id,
+    `Updated ${target.method.toUpperCase()} account: ${prevNumber} (${prevName}, active=${prevActive}) -> ${target.accountNumber} (${target.accountName}, active=${target.isActive})`,
+    'info'
+  );
+  saveStateToDisk();
+
+  return res.json({
+    success: true,
+    account: target,
+    methods: paymentMethodSettings,
+    accounts: receivingAccounts,
+  });
+}
+
+function handleDeleteReceivingAccount(req: Request, res: Response) {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+
+  const targetId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+  const idx = receivingAccounts.findIndex((acc) => acc.id === targetId);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Receiving account not found.' });
+  }
+
+  const [removed] = receivingAccounts.splice(idx, 1);
+  adminWalletService.deleteReceivingAccountFromDb(removed.id);
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    auth.caller!.role,
+    'PAYMENT_ACCOUNT_DELETED',
+    'settings',
+    removed.id,
+    `Removed ${removed.method.toUpperCase()} receiving account ${removed.accountNumber} (${removed.accountName})`,
+    'warning'
+  );
+  saveStateToDisk();
+
+  return res.json({
+    success: true,
+    methods: paymentMethodSettings,
+    accounts: receivingAccounts,
+  });
+}
+
+app.post('/api/admin/payment-settings/accounts', handleCreateReceivingAccount);
+app.patch('/api/admin/payment-settings/accounts/:id', handleUpdateReceivingAccount);
+app.delete('/api/admin/payment-settings/accounts/:id', handleDeleteReceivingAccount);
+
+// Legacy admin receiving-accounts endpoints (strictly admin-authorized as well)
+app.get('/api/admin/receiving-accounts', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) {
+    return res.status(auth.status || 403).json({ error: auth.error });
+  }
+  res.json({ methods: paymentMethodSettings, accounts: receivingAccounts });
+});
+app.post('/api/admin/receiving-accounts', handleCreateReceivingAccount);
+app.patch('/api/admin/receiving-accounts/:id', handleUpdateReceivingAccount);
+app.delete('/api/admin/receiving-accounts/:id', handleDeleteReceivingAccount);
+
+// POST /api/verify-et/verify - Verify Telebirr or CBE transaction via Verify.ET & credit atomically ONLY if verified+matched+exact ETB
+app.post('/api/verify-et/verify', async (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      state: 'failed',
+      error: 'Please sign in before verifying a transaction.',
+    });
+  }
+
+  const tamperCheck = detectManipulatedDepositPayload(req, user, 'POST /api/verify-et/verify');
+  if (tamperCheck.tampered) {
+    return res.status(tamperCheck.status || 400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      code: tamperCheck.code,
+      error: tamperCheck.reason || 'Invalid deposit verification payload.',
+    });
+  }
+
+  const amountValidation = validateDepositAmountInput(req.body?.depositAmount);
+  if (!amountValidation.valid || amountValidation.amount === undefined) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      error: amountValidation.error || 'Please enter a valid deposit amount.',
+    });
+  }
+
+  const validation = validateVerifyEtRequest(
+    req.body?.method,
+    req.body?.reference
+  );
+  if (!validation.valid || !validation.method || !validation.reference) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      error: validation.error || 'Invalid verification input.',
+    });
+  }
+
+  const methodLabel = validation.method === 'telebirr' ? 'Telebirr' : 'CBE';
+  const paySettings = adminWalletService.getPaymentSettings();
+
+  if (!paySettings.depositsEnabled) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      code: 'DEPOSITS_DISABLED',
+      provider: validation.method,
+      error: 'Deposits are currently disabled by the administrator.',
+    });
+  }
+
+  const methodEnabledInSettings =
+    validation.method === 'telebirr' ? paySettings.telebirrEnabled : paySettings.cbeEnabled;
+  if (!methodEnabledInSettings || !paymentMethodSettings[validation.method]?.enabled) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      code: 'PAYMENT_METHOD_DISABLED',
+      provider: validation.method,
+      error: `${methodLabel} deposits are currently disabled by the administrator.`,
+    });
+  }
+
+  const activeDbAccounts = adminWalletService
+    .listReceivingAccounts()
+    .filter(
+      (acc) =>
+        acc.provider.toLowerCase() === validation.method &&
+        acc.isActive &&
+        acc.isAuthorized
+    );
+  const activeMethodAccounts =
+    activeDbAccounts.length > 0
+      ? activeDbAccounts.map((acc) => ({
+          id: acc.id,
+          method: validation.method!,
+          accountNumber: acc.accountNumber,
+          accountName: acc.accountHolderName,
+          isActive: acc.isActive,
+          createdAt: acc.createdAt,
+        }))
+      : receivingAccounts.filter(
+          (acc) => acc.method === validation.method && acc.isActive
+        );
+
+  if (activeMethodAccounts.length === 0) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      provider: validation.method,
+      error: `No active ${methodLabel} receiving account is configured by the administrator.`,
+    });
+  }
+
+  const selectedReceivingAccountId =
+    typeof req.body?.selectedReceivingAccountId === 'string'
+      ? req.body.selectedReceivingAccountId.trim()
+      : undefined;
+
+  const targetAccount =
+    (selectedReceivingAccountId &&
+      activeMethodAccounts.find((acc) => acc.id === selectedReceivingAccountId)) ||
+    activeMethodAccounts[0];
+
+  const settlementAccountSnapshot: SettlementAccountSnapshot = {
+    id: targetAccount.id,
+    accountNumber: targetAccount.accountNumber,
+    accountName: targetAccount.accountName,
+  };
+
+  if (amountValidation.amount < paySettings.minDepositETB) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      code: 'BELOW_MIN_DEPOSIT',
+      provider: validation.method,
+      error: `Minimum deposit is ${paySettings.minDepositETB.toFixed(2)} ETB.`,
+    });
+  }
+  if (amountValidation.amount > paySettings.maxDepositETB) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      code: 'ABOVE_MAX_DEPOSIT',
+      provider: validation.method,
+      error: `Maximum single deposit is ${paySettings.maxDepositETB.toFixed(2)} ETB.`,
+    });
+  }
+
+  adminWalletService.syncUserRecord(user);
+  const preRestriction = adminWalletService.getPlayerRiskRestriction(user.id);
+  if (preRestriction.scope === 'DEPOSIT' || preRestriction.scope === 'BOTH') {
+    const expiryText = preRestriction.expiresAt
+      ? ` (expires ${new Date(preRestriction.expiresAt).toLocaleString()})`
+      : ' (until removed by an administrator)';
+    return res.status(403).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      code: 'PLAYER_DEPOSIT_RESTRICTED',
+      provider: validation.method,
+      restriction: preRestriction,
+      error: `Your account deposits are temporarily restricted${expiryText}: ${preRestriction.reason || 'Administrative review'}.`,
+    });
+  }
+  const preAllowance = adminWalletService.getPlayerDepositAllowance(user.id);
+  if (amountValidation.amount > preAllowance.dailyRemainingETB) {
+    return res.status(400).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      code: 'DAILY_DEPOSIT_LIMIT_EXCEEDED',
+      provider: validation.method,
+      error: `Daily deposit limit (${paySettings.dailyDepositLimitETB.toFixed(2)} ETB) exceeded. Remaining allowance today: ${preAllowance.dailyRemainingETB.toFixed(2)} ETB.`,
+    });
+  }
+
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      state: 'failed',
+      code: 'VERIFY_ET_NOT_CONFIGURED',
+      error:
+        'Verify.ET API key (VERIFY_ET_API_KEY) is not configured on the server. Add it in your environment secrets to enable live verification.',
+    });
+  }
+
+  const idempotencyKey =
+    typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
+      ? req.headers['idempotency-key'].trim()
+      : null;
+
+  let reservedDeposit: any;
+  try {
+    adminWalletService.syncUserRecord(user);
+    const reservation = adminWalletService.reserveDepositAttempt({
+      playerId: user.id,
+      provider: validation.method,
+      reference: validation.reference,
+      declaredAmountEtb: amountValidation.amount,
+      receivingAccountId: settlementAccountSnapshot.id,
+      receivingAccountNumber: settlementAccountSnapshot.accountNumber,
+      receivingAccountHolderName: settlementAccountSnapshot.accountName,
+      idempotencyKey,
+      enforceMinMaxLimits: true,
+    });
+
+    if (reservation.outcome === 'DUPLICATE') {
+      logAuditEvent(
+        user.id,
+        user.displayName,
+        user.role,
+        'DEPOSIT_DUPLICATE_REJECTED',
+        'player',
+        reservation.existingDepositId || user.id,
+        `Duplicate ${methodLabel} reference rejected: ${validation.reference}`,
+        'warning'
+      );
+      saveStateToDisk();
+      return res.status(409).json({
+        success: false,
+        state: 'failed',
+        depositStatus: 'DUPLICATE',
+        failureCategory: 'duplicate',
+        code: 'DUPLICATE_REFERENCE',
+        provider: validation.method,
+        error: reservation.reason,
+      });
+    }
+
+    if (reservation.outcome === 'IDEMPOTENT_REPLAY') {
+      const existing = reservation.depositRow;
+      if (existing.deposit_status !== 'PENDING') {
+        const mappedRec = adminWalletService.mapDepositRowToRecord(existing);
+        const synced = syncUserBalanceFromDb(user.id);
+        const creditedAmt =
+          existing.processing_status === 'credited'
+            ? existing.verified_amount_minor
+              ? minorToEtb(existing.verified_amount_minor)
+              : minorToEtb(existing.declared_amount_minor)
+            : undefined;
+        return res.status(200).json({
+          success: existing.deposit_status === 'VERIFIED',
+          state: existing.deposit_status === 'VERIFIED' ? 'verified' : 'failed',
+          alreadyApplied: true,
+          depositId: existing.id,
+          depositStatus: existing.deposit_status,
+          credited: existing.processing_status === 'credited',
+          creditedAmountETB: creditedAmt,
+          newBalanceETB: synced?.balance,
+          provider: validation.method,
+          requestId: existing.verify_et_request_id || undefined,
+          message: mappedRec.verification?.reason,
+          error: existing.deposit_status === 'VERIFIED' ? undefined : existing.failure_reason || undefined,
+        });
+      }
+      reservedDeposit = existing;
+    } else {
+      reservedDeposit = reservation.depositRow;
+    }
+  } catch (reserveErr) {
+    if (reserveErr instanceof AdminWalletError) {
+      const isRateLimited =
+        reserveErr.code === 'RATE_LIMIT_EXCEEDED' ||
+        reserveErr.code === 'TEMPORARY_DEPOSIT_RESTRICTION';
+      const restriction = adminWalletService.getPlayerRiskRestriction(user.id);
+      const cooldown =
+        isRateLimited || reserveErr.code === 'PLAYER_DEPOSIT_RESTRICTED'
+          ? adminWalletService.getPlayerDepositCooldown(user.id)
+          : null;
+      return res.status(reserveErr.statusCode).json({
+        success: false,
+        state: 'failed',
+        failureCategory: isRateLimited ? 'rate_limit' : 'validation',
+        rateLimited: isRateLimited,
+        retryAfterSeconds: cooldown?.remainingSeconds || (isRateLimited ? 60 : undefined),
+        depositLockedUntil: cooldown?.cooldownUntil ?? undefined,
+        restriction,
+        code: reserveErr.code,
+        provider: validation.method,
+        error: reserveErr.message,
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      state: 'failed',
+      provider: validation.method,
+      error: 'Unable to reserve deposit verification request.',
+    });
+  }
+
+  const dedupeKey = `${user.id}:${validation.method}:${validation.reference.toLowerCase()}`;
+  inFlightVerifications.add(dedupeKey);
+  cleanupPendingVerificationMeta();
+
+  try {
+    const baseUrl = getSafeVerifyEtBaseUrl();
+
+    // If replaying a pending reservation that already has a Verify.ET requestId, poll instead of creating a new one
+    if (reservedDeposit.verify_et_request_id) {
+      const pollUrl = `${baseUrl}/api/verify/${encodeURIComponent(reservedDeposit.verify_et_request_id)}`;
+      const pollRes = await fetchVerifyEtJson(pollUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': apiKey,
+        },
+      });
+      logVerifyEtDiagnostic(
+        'GET /api/verify/:requestId (idempotent-replay)',
+        pollRes.status,
+        reservedDeposit.verify_et_request_id,
+        pollRes.body
+      );
+
+      if (pollRes.ok || pollRes.status === 202) {
+        const normalized = normalizeVerifyEtPayload(pollRes.body, validation.reference);
+        const depositValidation =
+          normalized.state === 'verified'
+            ? evaluateDepositMatch(
+                normalized,
+                amountValidation.amount,
+                settlementAccountSnapshot,
+                validation.method
+              )
+            : null;
+
+        const settlement = adminWalletService.applyVerifyEtVerificationResult({
+          depositId: reservedDeposit.id,
+          playerId: user.id,
+          verifyEtState: normalized.state,
+          requestId: normalized.requestId || reservedDeposit.verify_et_request_id,
+          transactionStatus: normalized.transactionStatus,
+          processingStatus: normalized.processingStatus,
+          verifiedAmountEtb: depositValidation?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+          verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+          providerReference: normalized.transaction?.referenceNumber ?? null,
+          receiverAccount:
+            normalized.transaction?.receiverAccount ??
+            normalized.settlementAccountMatch?.matchedSettlementAccount ??
+            null,
+          receiverName: normalized.transaction?.receiverName ?? null,
+          payerAccount: normalized.transaction?.senderAccount ?? null,
+          payerName: normalized.transaction?.senderName ?? null,
+          settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+          settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+          matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+          matchReason: depositValidation?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+          failureReason:
+            normalized.state === 'failed'
+              ? normalized.message || 'Verification failed'
+              : depositValidation && !depositValidation.canMakeDeposit
+              ? depositValidation.message
+              : null,
+          rawPayload: pollRes.body,
+          autoCredit: true,
+          actor: { id: user.id, displayName: user.displayName, role: user.role },
+        });
+        const synced = syncUserBalanceFromDb(user.id);
+        saveStateToDisk();
+
+        if (normalized.state !== 'pending') {
+          pendingVerificationMeta.delete(reservedDeposit.verify_et_request_id);
+        }
+
+        if (normalized.state === 'failed') {
+          return res.status(200).json({
+            success: false,
+            state: 'failed',
+            depositId: reservedDeposit.id,
+            depositStatus: settlement.depositStatus,
+            credited: false,
+            failureCategory: normalized.failureCategory || 'transaction_failed',
+            processingStatus: normalized.processingStatus,
+            transactionStatus: normalized.transactionStatus,
+            errorCode: normalized.errorCode,
+            retryable: normalized.retryable,
+            provider: validation.method,
+            requestId: normalized.requestId || reservedDeposit.verify_et_request_id,
+            error: normalized.message || 'Transaction could not be verified by Verify.ET.',
+            transaction: normalized.transaction,
+            settlementAccountMatch: normalized.settlementAccountMatch,
+            depositValidation: null,
+          });
+        }
+
+        return res.status(normalized.state === 'pending' ? 202 : 200).json({
+          success: settlement.depositStatus !== 'DUPLICATE',
+          state: normalized.state,
+          depositId: reservedDeposit.id,
+          depositStatus: settlement.depositStatus,
+          credited: settlement.credited,
+          creditedAmountETB: settlement.credited
+            ? (depositValidation?.verifiedAmount ?? amountValidation.amount)
+            : undefined,
+          alreadyApplied: settlement.alreadyCredited,
+          newBalanceETB: synced?.balance ?? settlement.newBalanceETB,
+          provider: validation.method,
+          requestId: normalized.requestId || reservedDeposit.verify_et_request_id,
+          pollAfterMs: normalized.pollAfterMs,
+          processingStatus: normalized.processingStatus,
+          transactionStatus: normalized.transactionStatus,
+          message: settlement.credited
+            ? `Deposit Made Successfully — ${(depositValidation?.verifiedAmount ?? amountValidation.amount).toFixed(2)} ETB credited to your wallet.`
+            : normalized.message,
+          transaction: normalized.transaction,
+          settlementAccountMatch: normalized.settlementAccountMatch,
+          depositValidation,
+        });
+      }
+    }
+
+    const endpoint = `${baseUrl}/api/verify?waitMs=8000`;
+    const verifyIdempotencyKey = idempotencyKey || `bingo-dep-${reservedDeposit.id}`;
+
+    const verifyPayload: Record<string, string> =
+      validation.method === 'telebirr'
+        ? {
+            bank: 'telebirr',
+            transactionNumber: validation.reference,
+            settlementAccount: settlementAccountSnapshot.accountNumber,
+          }
+        : {
+            bank: 'cbe',
+            reference: validation.reference,
+            settlementAccount: settlementAccountSnapshot.accountNumber,
+          };
+
+    if (validation.method === 'cbe' && validation.inputType === 'reference') {
+      const digits = settlementAccountSnapshot.accountNumber.replace(/\D/g, '');
+      if (digits.length === 13) {
+        verifyPayload.accountNumber = digits;
+      } else if (digits.length >= 8) {
+        verifyPayload.accountSuffix = digits.slice(-8);
+      }
+    }
+
+    const initialResult = await fetchVerifyEtJson(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-api-key': apiKey,
+        'Idempotency-Key': verifyIdempotencyKey,
+      },
+      body: JSON.stringify(verifyPayload),
+    });
+
+    const initialReqId =
+      pickFirstString(
+        initialResult.body.requestId,
+        (initialResult.body.data as Record<string, unknown> | undefined)?.requestId,
+        (initialResult.body.data as Record<string, unknown> | undefined)?.id
+      ) || undefined;
+    logVerifyEtDiagnostic('POST /api/verify', initialResult.status, initialReqId, initialResult.body);
+
+    if (!initialResult.ok && initialResult.status !== 202) {
+      const apiErrMsg =
+        extractVerifyEtErrorMessage(initialResult.body) ||
+        `Verify.ET returned HTTP ${initialResult.status}.`;
+
+      adminWalletService.applyVerifyEtVerificationResult({
+        depositId: reservedDeposit.id,
+        playerId: user.id,
+        verifyEtState: 'failed',
+        requestId: initialReqId ?? null,
+        failureReason: apiErrMsg,
+        rawPayload: initialResult.body,
+        autoCredit: false,
+        actor: { id: user.id, displayName: user.displayName, role: user.role },
+      });
+      saveStateToDisk();
+
+      return res.status(initialResult.status >= 400 && initialResult.status < 600 ? initialResult.status : 502).json({
+        success: false,
+        state: 'failed',
+        depositId: reservedDeposit.id,
+        depositStatus: 'FAILED',
+        credited: false,
+        failureCategory: 'api_error',
+        provider: validation.method,
+        error: apiErrMsg,
+      });
+    }
+
+    let normalized = normalizeVerifyEtPayload(initialResult.body, validation.reference);
+    let latestBody = initialResult.body;
+
+    if (normalized.requestId && normalized.state === 'pending') {
+      pendingVerificationMeta.set(normalized.requestId, {
+        requestId: normalized.requestId,
+        userId: user.id,
+        method: validation.method,
+        referenceKey: dedupeKey,
+        depositAmount: amountValidation.amount,
+        settlementAccountSnapshot,
+        createdAt: Date.now(),
+      });
+      saveStateToDisk();
+    }
+
+    if (normalized.state === 'pending' && normalized.requestId) {
+      const waitMs = Math.min(normalized.pollAfterMs ?? 1500, 2000);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+
+      const pollUrl = `${baseUrl}/api/verify/${encodeURIComponent(normalized.requestId)}`;
+      try {
+        const pollRes = await fetchVerifyEtJson(pollUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            'x-api-key': apiKey,
+          },
+        });
+        logVerifyEtDiagnostic(
+          'GET /api/verify/:requestId (initial-poll)',
+          pollRes.status,
+          normalized.requestId,
+          pollRes.body
+        );
+
+        if (pollRes.ok || pollRes.status === 202) {
+          normalized = normalizeVerifyEtPayload(pollRes.body, validation.reference);
+          latestBody = pollRes.body;
+        } else if (pollRes.status === 401 || pollRes.status === 403 || pollRes.status === 404) {
+          const pollErrMsg =
+            extractVerifyEtErrorMessage(pollRes.body) ||
+            `Verify.ET returned HTTP ${pollRes.status}.`;
+          pendingVerificationMeta.delete(normalized.requestId);
+          adminWalletService.applyVerifyEtVerificationResult({
+            depositId: reservedDeposit.id,
+            playerId: user.id,
+            verifyEtState: 'failed',
+            requestId: normalized.requestId,
+            failureReason: pollErrMsg,
+            rawPayload: pollRes.body,
+            autoCredit: false,
+            actor: { id: user.id, displayName: user.displayName, role: user.role },
+          });
+          saveStateToDisk();
+          return res.status(pollRes.status).json({
+            success: false,
+            state: 'failed',
+            depositId: reservedDeposit.id,
+            depositStatus: 'FAILED',
+            credited: false,
+            failureCategory: 'api_error',
+            provider: validation.method,
+            requestId: normalized.requestId,
+            error: pollErrMsg,
+          });
+        }
+      } catch {
+        // Preserve pending requestId so client polling continues
+      }
+    }
+
+    if (normalized.requestId && normalized.state !== 'pending') {
+      pendingVerificationMeta.delete(normalized.requestId);
+    }
+
+    const depositValidation =
+      normalized.state === 'verified'
+        ? evaluateDepositMatch(
+            normalized,
+            amountValidation.amount,
+            settlementAccountSnapshot,
+            validation.method
+          )
+        : null;
+
+    if (
+      normalized.state === 'verified' &&
+      normalized.transaction &&
+      !normalized.transaction.receiverAccount &&
+      depositValidation?.receiverMatched
+    ) {
+      normalized.transaction.receiverAccount =
+        normalized.settlementAccountMatch?.matchedSettlementAccount ||
+        depositValidation.matchedAccountNumber ||
+        null;
+    }
+
+    const settlement = adminWalletService.applyVerifyEtVerificationResult({
+      depositId: reservedDeposit.id,
+      playerId: user.id,
+      verifyEtState: normalized.state,
+      requestId: normalized.requestId ?? null,
+      transactionStatus: normalized.transactionStatus ?? null,
+      processingStatus: normalized.processingStatus ?? null,
+      verifiedAmountEtb: depositValidation?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+      verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+      providerReference: normalized.transaction?.referenceNumber ?? null,
+      receiverAccount:
+        normalized.transaction?.receiverAccount ??
+        normalized.settlementAccountMatch?.matchedSettlementAccount ??
+        null,
+      receiverName: normalized.transaction?.receiverName ?? null,
+      payerAccount: normalized.transaction?.senderAccount ?? null,
+      payerName: normalized.transaction?.senderName ?? null,
+      settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+      settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+      matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+      matchReason: depositValidation?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+      failureReason:
+        normalized.state === 'failed'
+          ? normalized.message || 'Verification failed'
+          : depositValidation && !depositValidation.canMakeDeposit
+          ? depositValidation.message
+          : null,
+      rawPayload: latestBody,
+      autoCredit: true,
+      actor: { id: user.id, displayName: user.displayName, role: user.role },
+    });
+
+    const synced = syncUserBalanceFromDb(user.id);
+    saveStateToDisk();
+
+    if (settlement.depositStatus === 'DUPLICATE') {
+      return res.status(409).json({
+        success: false,
+        state: 'failed',
+        depositId: reservedDeposit.id,
+        depositStatus: 'DUPLICATE',
+        credited: false,
+        failureCategory: 'duplicate',
+        code: 'DUPLICATE_REFERENCE',
+        provider: validation.method,
+        requestId: normalized.requestId,
+        error: settlement.matchFailureReason || 'This transaction reference has already been used.',
+      });
+    }
+
+    if (normalized.state === 'failed') {
+      return res.status(200).json({
+        success: false,
+        state: 'failed',
+        depositId: reservedDeposit.id,
+        depositStatus: settlement.depositStatus,
+        credited: false,
+        failureCategory: normalized.failureCategory || 'transaction_failed',
+        processingStatus: normalized.processingStatus,
+        transactionStatus: normalized.transactionStatus,
+        errorCode: normalized.errorCode,
+        retryable: normalized.retryable,
+        provider: validation.method,
+        requestId: normalized.requestId,
+        error: normalized.message || 'Transaction could not be verified by Verify.ET.',
+        transaction: normalized.transaction,
+        settlementAccountMatch: normalized.settlementAccountMatch,
+        depositValidation: null,
+      });
+    }
+
+    return res.status(normalized.state === 'pending' ? 202 : 200).json({
+      success: true,
+      state: normalized.state,
+      depositId: reservedDeposit.id,
+      depositStatus: settlement.depositStatus,
+      credited: settlement.credited,
+      creditedAmountETB: settlement.credited
+        ? (depositValidation?.verifiedAmount ?? amountValidation.amount)
+        : undefined,
+      alreadyApplied: settlement.alreadyCredited,
+      newBalanceETB: synced?.balance ?? settlement.newBalanceETB,
+      provider: validation.method,
+      requestId: normalized.requestId,
+      pollAfterMs: normalized.pollAfterMs,
+      processingStatus: normalized.processingStatus,
+      transactionStatus: normalized.transactionStatus,
+      message: settlement.credited
+        ? `Deposit Made Successfully — ${(depositValidation?.verifiedAmount ?? amountValidation.amount).toFixed(2)} ETB credited to your wallet.`
+        : normalized.message,
+      transaction: normalized.transaction,
+      settlementAccountMatch: normalized.settlementAccountMatch,
+      depositValidation,
+    });
+  } catch (err: unknown) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const netMsg = isAbort
+      ? 'Verify.ET request timed out. Please try again.'
+      : 'Unable to reach Verify.ET verification service. Please try again.';
+    try {
+      adminWalletService.applyVerifyEtVerificationResult({
+        depositId: reservedDeposit.id,
+        playerId: user.id,
+        verifyEtState: 'failed',
+        failureReason: netMsg,
+        autoCredit: false,
+        actor: { id: user.id, displayName: user.displayName, role: user.role },
+      });
+      saveStateToDisk();
+    } catch {
+      // Ignore secondary error
+    }
+    return res.status(504).json({
+      success: false,
+      state: 'failed',
+      depositId: reservedDeposit.id,
+      depositStatus: 'FAILED',
+      credited: false,
+      failureCategory: 'network_error',
+      provider: validation.method,
+      error: netMsg,
+    });
+  } finally {
+    inFlightVerifications.delete(dedupeKey);
+  }
 });
 
-// Request withdrawal (validates eligibility/limits, deduplicates idempotency key, and reserves available balance)
-app.post('/api/wallet/withdraw', async (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
-  }
-  const userId = auth.user.id;
-  const { amount, accountIdentifier, accountName, payoutMethod, idempotencyKey } = req.body;
-  const headerIdemp = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
-
-  const numAmount = parseFloat(amount);
-  if (isNaN(numAmount) || numAmount <= 0) {
-    return res.status(400).json({
+// GET /api/verify-et/status/:requestId - Poll async verification status & credit ONLY if verified+matched+exact ETB
+app.get('/api/verify-et/status/:requestId', async (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({
       success: false,
-      message: 'A valid withdrawal amount is required.',
+      state: 'failed',
+      failureCategory: 'validation',
+      error: 'Please sign in before checking verification status.',
     });
   }
 
-  if (!accountIdentifier || typeof accountIdentifier !== 'string') {
+  const requestId = typeof req.params.requestId === 'string' ? req.params.requestId.trim() : '';
+  if (!/^[A-Za-z0-9_-]{4,128}$/.test(requestId)) {
     return res.status(400).json({
       success: false,
-      message: 'Telebirr account number / phone number is required.',
+      state: 'failed',
+      failureCategory: 'validation',
+      error: 'Invalid verification request ID.',
     });
   }
 
-  if (!accountName || typeof accountName !== 'string' || accountName.trim().length < 2) {
-    return res.status(400).json({
-      success: false,
-      message: 'Telebirr account holder name is required.',
+  const meta = pendingVerificationMeta.get(requestId);
+  const dbDep = adminWalletService.getDepositRequestRawByRequestId(requestId);
+
+  if (meta && meta.userId !== user.id && user.role !== 'admin') {
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      endpoint: 'GET /api/verify-et/status/:requestId',
+      reason: `User ${user.id} attempted to inspect another player's pending Verify.ET requestId (${requestId}).`,
+      metadata: { targetUserId: meta.userId, requestId },
     });
-  }
-
-  const accountEligible = !Boolean((auth.user as any).isSuspended || (auth.user as any).isBanned);
-
-  const result = await WalletLedgerService.requestWithdrawal(
-    userId,
-    numAmount,
-    accountIdentifier,
-    accountName,
-    payoutMethod || 'telebirr',
-    idempotencyKey || headerIdemp,
-    accountEligible
-  );
-
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  if (result.wallet) {
-    auth.user.balance = result.wallet.availableBalance;
-  }
-  if (!result.duplicate) {
     saveStateToDisk();
-    broadcastEvent('WALLET_UPDATED', {
-      userId,
-      wallet: result.wallet,
-      withdrawal: result.withdrawal,
+    return res.status(403).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      error: 'You are not authorized to view this verification request.',
+    });
+  }
+  if (dbDep && dbDep.player_id !== user.id && user.role !== 'admin') {
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: dbDep.provider,
+      transactionReference: dbDep.transaction_reference,
+      endpoint: 'GET /api/verify-et/status/:requestId',
+      reason: `User ${user.id} attempted to access deposit request ${dbDep.id} belonging to ${dbDep.player_id}.`,
+      metadata: { targetPlayerId: dbDep.player_id, requestId },
+    });
+    saveStateToDisk();
+    return res.status(403).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'validation',
+      error: 'You are not authorized to view this verification request.',
+    });
+  }
+  if (!meta && !dbDep && user.role !== 'admin') {
+    return res.status(404).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'not_found',
+      error: 'Verification request not found for your account.',
     });
   }
 
+  if (dbDep && dbDep.processing_status === 'credited') {
+    const synced = syncUserBalanceFromDb(dbDep.player_id);
+    const mappedRec = adminWalletService.mapDepositRowToRecord(dbDep);
+    const creditedAmt = mappedRec.verifiedAmount ?? mappedRec.requestedAmount;
+    return res.status(200).json({
+      success: true,
+      state: 'verified',
+      depositId: dbDep.id,
+      depositStatus: 'VERIFIED',
+      credited: true,
+      creditedAmountETB: creditedAmt,
+      alreadyApplied: true,
+      newBalanceETB: synced?.balance,
+      provider: dbDep.provider,
+      requestId,
+      message: `Deposit Made Successfully — ${creditedAmt.toFixed(2)} ETB credited to your wallet.`,
+      transaction: {
+        status: dbDep.provider_transaction_status || 'success',
+        senderName: dbDep.payer_name || null,
+        senderAccount: dbDep.payer_account || null,
+        receiverName: dbDep.receiver_name || null,
+        receiverAccount: dbDep.receiver_account || null,
+        transactionDate: null,
+        amount: creditedAmt,
+        currency: dbDep.verified_currency || 'ETB',
+        referenceNumber: dbDep.transaction_reference,
+      },
+      depositValidation: {
+        hasAssignedAccounts: true,
+        receiverMatched: true,
+        ambiguous: false,
+        matchedAccountId: dbDep.receiving_account_id,
+        matchedAccountNumber: dbDep.receiving_account_number,
+        matchedAccountName: dbDep.receiving_account_holder_name,
+        expectedAmount: mappedRec.requestedAmount,
+        verifiedAmount: creditedAmt,
+        verifiedCurrency: dbDep.verified_currency || 'ETB',
+        currencyMatched: true,
+        amountMatched: true,
+        canMakeDeposit: true,
+        message: 'Valid transaction — deposit credited',
+      },
+    });
+  }
+
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      state: 'failed',
+      failureCategory: 'api_error',
+      code: 'VERIFY_ET_NOT_CONFIGURED',
+      error: 'Verify.ET API key (VERIFY_ET_API_KEY) is not configured on the server.',
+    });
+  }
+
+  try {
+    const baseUrl = getSafeVerifyEtBaseUrl();
+    const pollUrl = `${baseUrl}/api/verify/${encodeURIComponent(requestId)}`;
+    const pollRes = await fetchVerifyEtJson(pollUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'x-api-key': apiKey,
+      },
+    });
+
+    logVerifyEtDiagnostic('GET /api/verify/:requestId', pollRes.status, requestId, pollRes.body);
+
+    if (!pollRes.ok && pollRes.status !== 202) {
+      const apiErrMsg =
+        extractVerifyEtErrorMessage(pollRes.body) ||
+        `Verify.ET returned HTTP ${pollRes.status}.`;
+      if (dbDep) {
+        safeEmitFinancialNotification({
+          audience: 'admin',
+          category: 'DEPOSIT',
+          eventType: 'ADMIN_DEPOSIT_VERIFICATION_FAILED',
+          severity: 'warning',
+          title: 'Verify.ET status poll error',
+          message: `Status poll for deposit ${dbDep.id} (Ref: ${dbDep.transaction_reference}) returned HTTP ${pollRes.status}: ${apiErrMsg}`,
+          amountETB: minorToEtb(dbDep.declared_amount_minor),
+          relatedEntityType: 'deposit',
+          relatedEntityId: dbDep.id,
+          referenceId: dbDep.transaction_reference,
+          dedupeKey: `admin:poll_err:${dbDep.id}:${pollRes.status}`,
+        });
+      }
+      if (pollRes.status === 404 && meta) {
+        pendingVerificationMeta.delete(requestId);
+        saveStateToDisk();
+      }
+      return res.status(pollRes.status >= 400 && pollRes.status < 600 ? pollRes.status : 502).json({
+        success: false,
+        state: 'failed',
+        depositId: dbDep?.id,
+        failureCategory: 'api_error',
+        requestId,
+        error: apiErrMsg,
+      });
+    }
+
+    const normalized = normalizeVerifyEtPayload(pollRes.body);
+    const dbSnapshot: SettlementAccountSnapshot | null =
+      meta?.settlementAccountSnapshot ||
+      (dbDep?.receiving_account_number
+        ? {
+            id: dbDep.receiving_account_id || 'db-snapshot',
+            accountNumber: dbDep.receiving_account_number,
+            accountName: dbDep.receiving_account_holder_name || '',
+          }
+        : null);
+    const effectiveMethod: VerifyEtMethod | undefined =
+      meta?.method ||
+      (dbDep?.provider === 'cbe' || dbDep?.provider === 'telebirr' ? dbDep.provider : undefined) ||
+      normalized.provider;
+    const effectiveAmount: number | null =
+      meta?.depositAmount ??
+      (dbDep ? minorToEtb(dbDep.declared_amount_minor) : null);
+
+    if (normalized.state !== 'pending' && meta) {
+      pendingVerificationMeta.delete(requestId);
+    }
+
+    const depositValidation =
+      normalized.state === 'verified'
+        ? evaluateDepositMatch(
+            normalized,
+            effectiveAmount,
+            dbSnapshot,
+            effectiveMethod
+          )
+        : null;
+
+    if (
+      normalized.state === 'verified' &&
+      normalized.transaction &&
+      !normalized.transaction.receiverAccount &&
+      depositValidation?.receiverMatched
+    ) {
+      normalized.transaction.receiverAccount =
+        normalized.settlementAccountMatch?.matchedSettlementAccount ||
+        depositValidation.matchedAccountNumber ||
+        null;
+    }
+
+    let settlement: ReturnType<typeof adminWalletService.applyVerifyEtVerificationResult> | null = null;
+    if (dbDep) {
+      settlement = adminWalletService.applyVerifyEtVerificationResult({
+        depositId: dbDep.id,
+        playerId: dbDep.player_id,
+        verifyEtState: normalized.state,
+        requestId: normalized.requestId || requestId,
+        transactionStatus: normalized.transactionStatus ?? null,
+        processingStatus: normalized.processingStatus ?? null,
+        verifiedAmountEtb: depositValidation?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+        verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+        providerReference: normalized.transaction?.referenceNumber ?? null,
+        receiverAccount:
+          normalized.transaction?.receiverAccount ??
+          normalized.settlementAccountMatch?.matchedSettlementAccount ??
+          null,
+        receiverName: normalized.transaction?.receiverName ?? null,
+        payerAccount: normalized.transaction?.senderAccount ?? null,
+        payerName: normalized.transaction?.senderName ?? null,
+        settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+        settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+        matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+        matchReason: depositValidation?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+        failureReason:
+          normalized.state === 'failed'
+            ? normalized.message || 'Verification failed'
+            : depositValidation && !depositValidation.canMakeDeposit
+            ? depositValidation.message
+            : null,
+        rawPayload: pollRes.body,
+        autoCredit: true,
+        actor: { id: user.id, displayName: user.displayName, role: user.role },
+      });
+    }
+
+    const synced = dbDep ? syncUserBalanceFromDb(dbDep.player_id) : null;
+    saveStateToDisk();
+
+    if (settlement?.depositStatus === 'DUPLICATE') {
+      return res.status(409).json({
+        success: false,
+        state: 'failed',
+        depositId: dbDep?.id,
+        depositStatus: 'DUPLICATE',
+        credited: false,
+        failureCategory: 'duplicate',
+        code: 'DUPLICATE_REFERENCE',
+        provider: effectiveMethod,
+        requestId: normalized.requestId || requestId,
+        error: settlement.matchFailureReason || 'This transaction reference has already been used.',
+      });
+    }
+
+    if (normalized.state === 'failed') {
+      return res.status(200).json({
+        success: false,
+        state: 'failed',
+        depositId: dbDep?.id,
+        depositStatus: settlement?.depositStatus || 'FAILED',
+        credited: false,
+        failureCategory: normalized.failureCategory || 'transaction_failed',
+        processingStatus: normalized.processingStatus,
+        transactionStatus: normalized.transactionStatus,
+        errorCode: normalized.errorCode,
+        retryable: normalized.retryable,
+        provider: effectiveMethod,
+        requestId: normalized.requestId || requestId,
+        error: normalized.message || 'Transaction verification failed.',
+        transaction: normalized.transaction,
+        settlementAccountMatch: normalized.settlementAccountMatch,
+        depositValidation: null,
+      });
+    }
+
+    return res.status(normalized.state === 'pending' ? 202 : 200).json({
+      success: true,
+      state: normalized.state,
+      depositId: dbDep?.id,
+      depositStatus: settlement?.depositStatus || (normalized.state === 'pending' ? 'PENDING' : 'VERIFIED'),
+      credited: settlement?.credited ?? false,
+      creditedAmountETB: settlement?.credited
+        ? (depositValidation?.verifiedAmount ?? effectiveAmount ?? undefined)
+        : undefined,
+      alreadyApplied: settlement?.alreadyCredited ?? false,
+      newBalanceETB: synced?.balance ?? settlement?.newBalanceETB,
+      provider: effectiveMethod,
+      requestId: normalized.requestId || requestId,
+      pollAfterMs: normalized.pollAfterMs,
+      processingStatus: normalized.processingStatus,
+      transactionStatus: normalized.transactionStatus,
+      message: settlement?.credited
+        ? `Deposit Made Successfully — ${(depositValidation?.verifiedAmount ?? effectiveAmount ?? 0).toFixed(2)} ETB credited to your wallet.`
+        : normalized.message,
+      transaction: normalized.transaction,
+      settlementAccountMatch: normalized.settlementAccountMatch,
+      depositValidation,
+    });
+  } catch (err: unknown) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    const netMsg = isAbort
+      ? 'Status check timed out reaching Verify.ET.'
+      : 'Network error checking verification status with Verify.ET.';
+    if (dbDep) {
+      safeEmitFinancialNotification({
+        audience: 'admin',
+        category: 'DEPOSIT',
+        eventType: 'ADMIN_DEPOSIT_VERIFICATION_FAILED',
+        severity: 'warning',
+        title: 'Verify.ET status check failed',
+        message: `Status check for deposit ${dbDep.id} (Ref: ${dbDep.transaction_reference}) failed: ${netMsg}`,
+        amountETB: minorToEtb(dbDep.declared_amount_minor),
+        relatedEntityType: 'deposit',
+        relatedEntityId: dbDep.id,
+        referenceId: dbDep.transaction_reference,
+        dedupeKey: `admin:poll_net_err:${dbDep.id}:${Math.floor(Date.now() / 60000)}`,
+      });
+    }
+    return res.status(504).json({
+      success: false,
+      state: 'failed',
+      depositId: dbDep?.id,
+      failureCategory: 'network_error',
+      requestId,
+      error: netMsg,
+    });
+  }
+});
+
+// POST /api/verify-et/webhook - Idempotent Verify.ET webhook handler (never double-credits on retries)
+app.post('/api/verify-et/webhook', (req: Request, res: Response) => {
+  const secret = (process.env.VERIFY_ET_WEBHOOK_SECRET || '').trim();
+  if (!secret) {
+    return res.status(503).json({ error: 'Verify.ET webhook secret is not configured.' });
+  }
+  const providedSig = String(
+    req.headers['x-verify-et-signature'] ||
+      req.headers['x-webhook-signature'] ||
+      req.headers['x-signature'] ||
+      ''
+  ).trim();
+  if (!providedSig) {
+    adminWalletService.recordManipulatedRequestAlert({
+      endpoint: 'POST /api/verify-et/webhook',
+      reason: 'Webhook request rejected: missing HMAC signature header.',
+    });
+    saveStateToDisk();
+    return res.status(401).json({ error: 'Missing webhook signature.' });
+  }
+
+  const expectedHmac = crypto
+    .createHmac('sha256', secret)
+    .update(JSON.stringify(req.body || {}))
+    .digest('hex');
+  const providedBuf = Buffer.from(providedSig.replace(/^sha256=/i, ''), 'utf8');
+  const expectedBuf = Buffer.from(expectedHmac, 'utf8');
+  if (
+    providedBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(providedBuf, expectedBuf)
+  ) {
+    adminWalletService.recordManipulatedRequestAlert({
+      endpoint: 'POST /api/verify-et/webhook',
+      reason: 'Webhook request rejected: invalid HMAC-SHA256 signature.',
+    });
+    saveStateToDisk();
+    return res.status(401).json({ error: 'Invalid webhook signature.' });
+  }
+
+  const normalized = normalizeVerifyEtPayload((req.body || {}) as Record<string, unknown>);
+  if (!normalized.requestId) {
+    return res.status(400).json({ error: 'Webhook payload missing requestId.' });
+  }
+
+  const dbDep = adminWalletService.getDepositRequestRawByRequestId(normalized.requestId);
+  if (!dbDep) {
+    return res.status(404).json({ error: 'Deposit matching webhook requestId not found.' });
+  }
+
+  const snapshot: SettlementAccountSnapshot | null = dbDep.receiving_account_number
+    ? {
+        id: dbDep.receiving_account_id || 'db-snapshot',
+        accountNumber: dbDep.receiving_account_number,
+        accountName: dbDep.receiving_account_holder_name || '',
+      }
+    : null;
+  const method: VerifyEtMethod = String(dbDep.provider).toLowerCase() === 'cbe' ? 'cbe' : 'telebirr';
+  const declaredEtb = minorToEtb(dbDep.declared_amount_minor);
+  const depVal =
+    normalized.state === 'verified'
+      ? evaluateDepositMatch(normalized, declaredEtb, snapshot, method)
+      : null;
+
+  const settlement = adminWalletService.applyVerifyEtVerificationResult({
+    depositId: dbDep.id,
+    playerId: dbDep.player_id,
+    verifyEtState: normalized.state,
+    requestId: normalized.requestId,
+    transactionStatus: normalized.transactionStatus ?? null,
+    processingStatus: normalized.processingStatus ?? null,
+    verifiedAmountEtb: depVal?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+    verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+    providerReference: normalized.transaction?.referenceNumber ?? null,
+    receiverAccount:
+      normalized.transaction?.receiverAccount ??
+      normalized.settlementAccountMatch?.matchedSettlementAccount ??
+      null,
+    receiverName: normalized.transaction?.receiverName ?? null,
+    payerAccount: normalized.transaction?.senderAccount ?? null,
+    payerName: normalized.transaction?.senderName ?? null,
+    settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+    settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+    matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+    matchReason: depVal?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+    failureReason:
+      normalized.state === 'failed'
+        ? normalized.message || 'Verification failed'
+        : depVal && !depVal.canMakeDeposit
+        ? depVal.message
+        : null,
+    rawPayload: req.body,
+    autoCredit: true,
+    actor: { id: 'verify-et-webhook', displayName: 'Verify.ET Webhook', role: 'system' },
+  });
+
+  syncUserBalanceFromDb(dbDep.player_id);
+  saveStateToDisk();
+
+  return res.json({
+    received: true,
+    depositId: dbDep.id,
+    depositStatus: settlement.depositStatus,
+    credited: settlement.credited,
+    alreadyApplied: settlement.alreadyCredited,
+  });
+});
+
+// =========================================================================
+// PLAYER WALLET & WITHDRAWAL ENDPOINTS
+// =========================================================================
+
+app.get('/api/wallet', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  try {
+    adminWalletService.syncUserRecord(user);
+    const data = adminWalletService.getPlayerWalletSummary(user.id);
+    syncUserBalanceFromDb(user.id);
+    res.json(data);
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    res.status(500).json({ error: 'Unable to load wallet overview.' });
+  }
+});
+
+app.get('/api/wallet/transactions', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const result = adminWalletService.queryAdminLedger({
+    userId: user.id,
+    type: typeof req.query.type === 'string' ? req.query.type : 'ALL',
+    status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    pageSize: typeof req.query.limit === 'string' ? Number(req.query.limit) : 150,
+    page: 1,
+  });
   res.json(result);
 });
 
-// Get user withdrawal requests
+app.get('/api/wallet/withdrawal-config', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const settings = adminWalletService.getPaymentSettings();
+  const allowance = adminWalletService.getPlayerWithdrawalAllowance(user.id);
+  res.json({
+    withdrawalsEnabled: settings.withdrawalsEnabled,
+    limits: {
+      currency: 'ETB',
+      supportedCurrencies: ['ETB'],
+      minWithdrawalETB: settings.minWithdrawalETB,
+      maxWithdrawalETB: settings.maxWithdrawalETB,
+      dailyWithdrawalLimitETB: settings.dailyWithdrawalLimitETB,
+      withdrawalsEnabled: settings.withdrawalsEnabled,
+      supportedProviders: ['TELEBIRR', 'CBE'],
+    },
+    allowance,
+  });
+});
+
 app.get('/api/wallet/withdrawals', (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
-  }
-  const list = WalletLedgerService.getWithdrawals(auth.user.id);
-
-  res.json({
-    success: true,
-    withdrawals: list,
-  });
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const withdrawals = adminWalletService.listPlayerWithdrawals(user.id);
+  res.json({ withdrawals });
 });
 
-// --- Admin Financial & Payment Endpoints (STRICTLY ADMIN ONLY) ---
+app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
 
-// Get financial overview summary metrics
-app.get('/api/admin/financial/overview', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const overview = WalletLedgerService.getFinancialOverview();
-  res.json({
-    success: true,
-    overview,
-  });
-});
-
-// Get all withdrawals enriched with player wallet balances (admin view)
-app.get('/api/admin/financial/withdrawals', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const statusFilter = req.query.status as string;
-  let list = WalletLedgerService.getAdminWithdrawals(users);
-  if (statusFilter && statusFilter !== 'ALL') {
-    list = list.filter((w) => w.status === statusFilter);
-  }
-
-  res.json({
-    success: true,
-    withdrawals: list,
-  });
-});
-
-// Stage 2: Admin moves PENDING withdrawal -> UNDER_REVIEW
-app.post('/api/admin/financial/withdrawals/:id/review', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const result = await WalletLedgerService.moveWithdrawalToUnderReview(
-    req.params.id,
-    auth.caller.id,
-    req.body?.note
-  );
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  saveStateToDisk();
-  if (result.wallet) {
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      withdrawal: result.withdrawal,
+  const tamperCheck = detectManipulatedWithdrawalPayload(req, user, 'POST /api/wallet/withdraw');
+  if (tamperCheck.tampered) {
+    return res.status(tamperCheck.status || 400).json({
+      error: tamperCheck.reason || 'Invalid withdrawal payload.',
+      code: tamperCheck.code,
     });
   }
 
-  res.json(result);
-});
-
-// Stage 3: Admin approves withdrawal (PENDING | UNDER_REVIEW -> APPROVED; keeps funds reserved)
-app.post('/api/admin/financial/withdrawals/:id/approve', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
+  const rawProvider = String(req.body?.provider ?? 'TELEBIRR').trim().toUpperCase();
+  if (rawProvider !== 'TELEBIRR' && rawProvider !== 'CBE') {
+    return res.status(400).json({ error: 'Withdrawal provider must be TELEBIRR or CBE.', code: 'INVALID_PROVIDER' });
   }
+  const provider: 'TELEBIRR' | 'CBE' = rawProvider;
 
-  const result = await WalletLedgerService.approveWithdrawal(
-    req.params.id,
-    auth.caller.id,
-    req.body?.note
+  const idempotencyKey =
+    (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+    `wd-${user.id}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+
+  const destinationAccount = String(
+    req.body?.destinationAccount || req.body?.telebirrPhone || req.body?.destination || ''
   );
-  if (!result.success) {
-    return res.status(400).json(result);
+  const amountEtb = Number(req.body?.amount);
+  if (!Number.isFinite(amountEtb) || amountEtb <= 0) {
+    return res.status(400).json({ error: 'Withdrawal amount must be a valid positive number in ETB.', code: 'INVALID_AMOUNT' });
   }
+  const accountHolderName = String(req.body?.accountHolderName || '');
+  const description = typeof req.body?.description === 'string' ? req.body.description : undefined;
 
-  saveStateToDisk();
-  if (result.wallet) {
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      withdrawal: result.withdrawal,
+  try {
+    adminWalletService.syncUserRecord(user);
+    const out = adminWalletService.createWithdrawalRequest({
+      userId: user.id,
+      amountEtb,
+      provider,
+      destinationAccount,
+      accountHolderName,
+      description,
+      idempotencyKey,
     });
-  }
-
-  res.json(result);
-});
-
-// Stage 4: Admin marks APPROVED withdrawal -> PROCESSING (Processing Payment)
-app.post('/api/admin/financial/withdrawals/:id/processing', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const result = await WalletLedgerService.markWithdrawalProcessing(
-    req.params.id,
-    auth.caller.id,
-    req.body?.note
-  );
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  saveStateToDisk();
-  if (result.wallet) {
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      withdrawal: result.withdrawal,
+    syncUserBalanceFromDb(user.id);
+    const walletData = adminWalletService.getPlayerWalletSummary(user.id);
+    saveStateToDisk();
+    res.status(out.alreadyApplied ? 200 : 201).json({
+      success: true,
+      alreadyApplied: out.alreadyApplied,
+      withdrawal: out.withdrawal,
+      wallet: walletData.wallet,
     });
-  }
-
-  res.json(result);
-});
-
-// Stage 5: Admin records outgoing Telebirr transaction reference & marks withdrawal PAID
-app.post('/api/admin/financial/withdrawals/:id/mark-paid', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const { paymentReference, note } = req.body || {};
-  const result = await WalletLedgerService.markWithdrawalPaid(
-    req.params.id,
-    auth.caller.id,
-    paymentReference,
-    note
-  );
-
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  saveStateToDisk();
-  if (result.wallet) {
-    const user = users.get(result.wallet.userId);
-    if (user) {
-      user.balance = result.wallet.availableBalance;
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      const restriction =
+        err.code === 'PLAYER_WITHDRAWAL_RESTRICTED'
+          ? adminWalletService.getPlayerRiskRestriction(user.id)
+          : undefined;
+      return res.status(err.statusCode).json({ error: err.message, code: err.code, restriction });
     }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      transaction: result.transaction,
-      withdrawal: result.withdrawal,
-    });
+    res.status(500).json({ error: 'Failed to submit withdrawal request.' });
   }
-
-  res.json(result);
 });
 
-// Admin rejects unsettled withdrawal (restores reserved balance to availableBalance once)
-app.post('/api/admin/financial/withdrawals/:id/reject', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
+app.post('/api/wallet/withdrawals/:id/cancel', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
 
-  const result = await WalletLedgerService.rejectWithdrawal(
-    req.params.id,
-    auth.caller.id,
-    req.body?.reason
-  );
-
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  if (result.wallet) {
-    const user = users.get(result.wallet.userId);
-    if (user) {
-      user.balance = result.wallet.availableBalance;
+  if (req.body && typeof req.body === 'object') {
+    const tamperCheck = detectManipulatedWithdrawalPayload(req, user, 'POST /api/wallet/withdrawals/:id/cancel');
+    if (tamperCheck.tampered) {
+      return res.status(tamperCheck.status || 400).json({
+        error: tamperCheck.reason || 'Invalid cancellation payload.',
+        code: tamperCheck.code,
+      });
     }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      transaction: result.transaction,
-      withdrawal: result.withdrawal,
+  }
+
+  const idempotencyKey =
+    typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
+      ? req.headers['idempotency-key'].trim()
+      : undefined;
+
+  try {
+    const out = adminWalletService.transitionWithdrawal({
+      withdrawalId: req.params.id,
+      action: 'cancel',
+      actor: {
+        id: user.id,
+        displayName: user.displayName,
+        role: 'player',
+      },
+      reason: String(req.body?.reason || 'Cancelled by player'),
+      idempotencyKey,
     });
-  }
-
-  saveStateToDisk();
-  res.json(result);
-});
-
-// Admin marks unsettled withdrawal as FAILED (restores reserved balance to availableBalance once)
-app.post('/api/admin/financial/withdrawals/:id/fail', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const result = await WalletLedgerService.failWithdrawal(
-    req.params.id,
-    auth.caller.id,
-    req.body?.reason
-  );
-
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  if (result.wallet) {
-    const user = users.get(result.wallet.userId);
-    if (user) {
-      user.balance = result.wallet.availableBalance;
+    syncUserBalanceFromDb(user.id);
+    const walletData = adminWalletService.getPlayerWalletSummary(user.id);
+    saveStateToDisk();
+    res.json({ success: true, alreadyApplied: Boolean(out.alreadyApplied), withdrawal: out.withdrawal, wallet: walletData.wallet });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
     }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      transaction: result.transaction,
-      withdrawal: result.withdrawal,
-    });
+    res.status(500).json({ error: 'Failed to cancel withdrawal.' });
   }
-
-  saveStateToDisk();
-  res.json(result);
 });
 
-// Get user deposit history
-app.get('/api/wallet/deposits', (req: Request, res: Response) => {
-  const auth = verifyAuthenticatedPlayer(req);
-  if (!auth.authenticated || !auth.user) {
-    return res.status(401).json({ success: false, message: auth.error });
-  }
-  const limit = parseInt(req.query.limit as string, 10) || 50;
-  const list = WalletLedgerService.getDeposits(auth.user.id, limit);
-
+app.get('/api/wallet/deposit-config', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const settings = adminWalletService.getPaymentSettings();
+  const accounts = adminWalletService
+    .listReceivingAccounts()
+    .filter((a) => a.isActive && a.isAuthorized);
+  const allowance = adminWalletService.getPlayerDepositAllowance(user.id);
+  const restriction = allowance.restriction;
   res.json({
-    success: true,
-    deposits: list,
+    depositsEnabled: settings.depositsEnabled,
+    telebirrEnabled: settings.telebirrEnabled,
+    cbeEnabled: settings.cbeEnabled,
+    limits: settings,
+    allowance,
+    restriction,
+    receivingAccounts: accounts,
+    accounts,
+    verificationServiceConfigured: Boolean((process.env.VERIFY_ET_API_KEY || '').trim()),
+    cooldown: adminWalletService.getPlayerDepositCooldown(user.id),
   });
 });
 
-// Get all deposits (admin view)
-app.get('/api/admin/financial/deposits', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
+app.get('/api/wallet/deposit-requests', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const depositRequests = adminWalletService.listDepositRequestsAdmin({ playerId: user.id });
+  res.json({ depositRequests });
+});
+
+// Optional SMS pre-fill helper ONLY (never proof of payment, never modifies balance)
+app.post('/api/wallet/deposit/extract-sms', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+  const rawSmsText = typeof req.body?.rawSmsText === 'string' ? req.body.rawSmsText.trim() : '';
+  if (!rawSmsText || rawSmsText.length > 4000) {
+    return res.status(400).json({ error: 'Please paste a valid payment SMS text (max 4000 chars).' });
+  }
+  const lower = rawSmsText.toLowerCase();
+  const providerDetected: 'TELEBIRR' | 'CBE' | 'UNKNOWN' =
+    lower.includes('telebirr') || lower.includes('ethiotelecom')
+      ? 'TELEBIRR'
+      : lower.includes('cbe') || lower.includes('commercial bank') || /\bft[a-z0-9]{6,}/i.test(rawSmsText)
+      ? 'CBE'
+      : 'UNKNOWN';
+
+  const refMatches = Array.from(
+    new Set(
+      (rawSmsText.match(/\b(?:FT[A-Z0-9]{6,20}|[A-Z]{2}[A-Z0-9]{6,18})\b/gi) || []).map((m) =>
+        m.toUpperCase()
+      )
+    )
+  );
+  const amtMatch = rawSmsText.match(/(?:ETB|Br\.?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)|([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:ETB|Birr)/i);
+  const amtRaw = amtMatch ? (amtMatch[1] || amtMatch[2] || '').replace(/,/g, '') : '';
+  const parsedAmount = amtRaw && Number.isFinite(Number(amtRaw)) ? Number(amtRaw) : null;
+
+  res.json({
+    extracted: {
+      providerDetected,
+      providerConfidence: providerDetected === 'UNKNOWN' ? 'LOW' : 'HIGH',
+      requiresManualProviderSelection: providerDetected === 'UNKNOWN',
+      transactionReference: refMatches[0] || null,
+      candidateReferences: refMatches,
+      hasMultipleReferences: refMatches.length > 1,
+      requiresReferenceConfirmation: refMatches.length !== 1,
+      amount: parsedAmount,
+      currency: parsedAmount !== null ? 'ETB' : null,
+      senderName: null,
+      senderAccount: null,
+      recipientName: null,
+      recipientAccount: null,
+      transactionDateText: null,
+      parseConfidence: refMatches.length > 0 && parsedAmount !== null ? 'PARSED' : 'PARTIAL',
+      confidenceLevel: refMatches.length > 0 ? 'MEDIUM' : 'LOW',
+      requiresManualCorrection: refMatches.length === 0 || parsedAmount === null,
+      warnings: ['SMS extraction is a non-authoritative convenience helper only.'],
+    },
+    disclaimer:
+      'SMS text is optional and assistive only. It is NEVER accepted as proof of payment — only backend Verify.ET confirmation can verify and credit a deposit.',
+  });
+});
+
+// POST /api/wallet/deposit-requests - Create & independently verify deposit request via Verify.ET
+app.post('/api/wallet/deposit-requests', async (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+
+  const tamperCheck = detectManipulatedDepositPayload(req, user, 'POST /api/wallet/deposit-requests');
+  if (tamperCheck.tampered) {
+    return res.status(tamperCheck.status || 400).json({
+      error: tamperCheck.reason || 'Invalid deposit submission payload.',
+      code: tamperCheck.code,
+    });
   }
 
-  const limit = parseInt(req.query.limit as string, 10) || 100;
-  const userIdFilter = req.query.userId as string;
-  const list = WalletLedgerService.getDeposits(userIdFilter || undefined, limit).map((d) => {
-    const owner = users.get(d.userId);
-    return {
-      ...d,
-      playerDisplayName: owner?.displayName,
-      playerUsername: owner?.username,
+  const providerUpper = String(req.body?.provider || '').trim().toUpperCase();
+  const method: VerifyEtMethod | null =
+    providerUpper === 'TELEBIRR' ? 'telebirr' : providerUpper === 'CBE' ? 'cbe' : null;
+  if (!method) {
+    return res.status(400).json({ error: 'Provider must be TELEBIRR or CBE.' });
+  }
+
+  const amountVal = validateDepositAmountInput(req.body?.amount);
+  if (!amountVal.valid || amountVal.amount === undefined) {
+    return res.status(400).json({ error: amountVal.error || 'Invalid deposit amount.' });
+  }
+
+  const refInput = req.body?.confirmedReferenceId ?? req.body?.reference;
+  const refVal = validateVerifyEtRequest(method, refInput);
+  if (!refVal.valid || !refVal.reference) {
+    return res.status(400).json({ error: refVal.error || 'Invalid transaction reference.' });
+  }
+
+  const currency = String(req.body?.currency || 'ETB').trim().toUpperCase();
+  if (currency !== 'ETB') {
+    return res.status(400).json({ error: 'Only ETB deposits are supported.' });
+  }
+
+  const paySettings = adminWalletService.getPaymentSettings();
+  if (!paySettings.depositsEnabled) {
+    return res.status(400).json({ error: 'Deposits are currently disabled by an administrator.', code: 'DEPOSITS_DISABLED' });
+  }
+  const methodEnabled = method === 'telebirr' ? paySettings.telebirrEnabled : paySettings.cbeEnabled;
+  if (!methodEnabled || !paymentMethodSettings[method]?.enabled) {
+    return res.status(400).json({ error: `${providerUpper} deposits are currently disabled by an administrator.`, code: 'PAYMENT_METHOD_DISABLED' });
+  }
+
+  const activeDbAccounts = adminWalletService
+    .listReceivingAccounts()
+    .filter((a) => a.provider === providerUpper && a.isActive && a.isAuthorized);
+  const reqAcctId =
+    typeof req.body?.receivingAccountId === 'string' ? req.body.receivingAccountId.trim() : '';
+  const targetAccount =
+    (reqAcctId && activeDbAccounts.find((a) => a.id === reqAcctId)) || activeDbAccounts[0];
+  if (!targetAccount) {
+    return res.status(400).json({ error: `No active authorized ${providerUpper} receiving account is configured.` });
+  }
+
+  const idempotencyKey =
+    typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
+      ? req.headers['idempotency-key'].trim()
+      : null;
+
+  let reserved: any;
+  try {
+    adminWalletService.syncUserRecord(user);
+    const reservation = adminWalletService.reserveDepositAttempt({
+      playerId: user.id,
+      provider: method,
+      reference: refVal.reference,
+      declaredAmountEtb: amountVal.amount,
+      receivingAccountId: targetAccount.id,
+      receivingAccountNumber: targetAccount.accountNumber,
+      receivingAccountHolderName: targetAccount.accountHolderName,
+      receivingAccountLabel: targetAccount.accountLabel || null,
+      rawPaymentSms: typeof req.body?.rawSmsText === 'string' ? req.body.rawSmsText.slice(0, 4000) : null,
+      idempotencyKey,
+      enforceMinMaxLimits: true,
+    });
+
+    if (reservation.outcome === 'DUPLICATE') {
+      logAuditEvent(
+        user.id,
+        user.displayName,
+        user.role,
+        'DEPOSIT_DUPLICATE_REJECTED',
+        'player',
+        reservation.existingDepositId || user.id,
+        `Duplicate ${providerUpper} deposit reference rejected: ${refVal.reference}`,
+        'warning'
+      );
+      saveStateToDisk();
+      return res.status(409).json({
+        error: reservation.reason,
+        code: 'DUPLICATE_REFERENCE',
+        depositStatus: 'DUPLICATE',
+      });
+    }
+
+    if (reservation.outcome === 'IDEMPOTENT_REPLAY') {
+      const existing = reservation.depositRow;
+      const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+      return res.status(200).json({
+        success: existing.deposit_status === 'VERIFIED' || existing.deposit_status === 'PENDING',
+        alreadyApplied: true,
+        credited: existing.processing_status === 'credited',
+        depositRequest: adminWalletService.mapDepositRowToRecord(existing),
+        wallet: walletSummary.wallet,
+      });
+    }
+    reserved = reservation.depositRow;
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      const isRateLimited =
+        err.code === 'RATE_LIMIT_EXCEEDED' || err.code === 'TEMPORARY_DEPOSIT_RESTRICTION';
+      const restriction = adminWalletService.getPlayerRiskRestriction(user.id);
+      const cooldown =
+        isRateLimited || err.code === 'PLAYER_DEPOSIT_RESTRICTED'
+          ? adminWalletService.getPlayerDepositCooldown(user.id)
+          : null;
+      return res.status(err.statusCode).json({
+        error: err.message,
+        code: err.code,
+        rateLimited: isRateLimited,
+        retryAfterSeconds: cooldown?.remainingSeconds || (isRateLimited ? 60 : undefined),
+        depositLockedUntil: cooldown?.cooldownUntil ?? undefined,
+        restriction,
+      });
+    }
+    return res.status(500).json({ error: 'Unable to submit deposit request.' });
+  }
+
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  if (!apiKey) {
+    saveStateToDisk();
+    const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    return res.status(202).json({
+      success: true,
+      credited: false,
+      depositRequest: adminWalletService.mapDepositRowToRecord(reserved),
+      wallet: walletSummary.wallet,
+    });
+  }
+
+  try {
+    const baseUrl = getSafeVerifyEtBaseUrl();
+    const verifyPayload: Record<string, string> =
+      method === 'telebirr'
+        ? {
+            bank: 'telebirr',
+            transactionNumber: refVal.reference,
+            settlementAccount: targetAccount.accountNumber,
+          }
+        : {
+            bank: 'cbe',
+            reference: refVal.reference,
+            settlementAccount: targetAccount.accountNumber,
+          };
+    if (method === 'cbe' && refVal.inputType === 'reference') {
+      const digits = targetAccount.accountNumber.replace(/\D/g, '');
+      if (digits.length === 13) verifyPayload.accountNumber = digits;
+      else if (digits.length >= 8) verifyPayload.accountSuffix = digits.slice(-8);
+    }
+
+    const apiRes = await fetchVerifyEtJson(`${baseUrl}/api/verify?waitMs=8000`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'x-api-key': apiKey,
+        'Idempotency-Key': idempotencyKey || `bingo-dep-${reserved.id}`,
+      },
+      body: JSON.stringify(verifyPayload),
+    });
+
+    if (apiRes.ok || apiRes.status === 202) {
+      const normalized = normalizeVerifyEtPayload(apiRes.body, refVal.reference);
+      const snap: SettlementAccountSnapshot = {
+        id: targetAccount.id,
+        accountNumber: targetAccount.accountNumber,
+        accountName: targetAccount.accountHolderName,
+      };
+      const depVal =
+        normalized.state === 'verified'
+          ? evaluateDepositMatch(normalized, amountVal.amount, snap, method)
+          : null;
+
+      const settlement = adminWalletService.applyVerifyEtVerificationResult({
+        depositId: reserved.id,
+        playerId: user.id,
+        verifyEtState: normalized.state,
+        requestId: normalized.requestId ?? null,
+        transactionStatus: normalized.transactionStatus ?? null,
+        processingStatus: normalized.processingStatus ?? null,
+        verifiedAmountEtb: depVal?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+        verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+        providerReference: normalized.transaction?.referenceNumber ?? null,
+        receiverAccount:
+          normalized.transaction?.receiverAccount ??
+          normalized.settlementAccountMatch?.matchedSettlementAccount ??
+          null,
+        receiverName: normalized.transaction?.receiverName ?? null,
+        payerAccount: normalized.transaction?.senderAccount ?? null,
+        payerName: normalized.transaction?.senderName ?? null,
+        settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+        settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+        matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+        matchReason: depVal?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+        failureReason:
+          normalized.state === 'failed'
+            ? normalized.message || 'Verification failed'
+            : depVal && !depVal.canMakeDeposit
+            ? depVal.message
+            : null,
+        rawPayload: apiRes.body,
+        autoCredit: true,
+        actor: { id: user.id, displayName: user.displayName, role: user.role },
+      });
+
+      syncUserBalanceFromDb(user.id);
+      saveStateToDisk();
+      const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+      return res.status(settlement.depositStatus === 'PENDING' ? 202 : 201).json({
+        success: true,
+        credited: settlement.credited,
+        depositRequest: adminWalletService.mapDepositRowToRecord(settlement.depositRow),
+        wallet: walletSummary.wallet,
+      });
+    }
+
+    const errMsg = extractVerifyEtErrorMessage(apiRes.body) || `Verify.ET returned HTTP ${apiRes.status}.`;
+    const settlement = adminWalletService.applyVerifyEtVerificationResult({
+      depositId: reserved.id,
+      playerId: user.id,
+      verifyEtState: 'failed',
+      failureReason: errMsg,
+      rawPayload: apiRes.body,
+      autoCredit: false,
+      actor: { id: user.id, displayName: user.displayName, role: user.role },
+    });
+    saveStateToDisk();
+    const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    return res.status(201).json({
+      success: true,
+      credited: false,
+      depositRequest: adminWalletService.mapDepositRowToRecord(settlement.depositRow),
+      wallet: walletSummary.wallet,
+    });
+  } catch {
+    saveStateToDisk();
+    const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    return res.status(202).json({
+      success: true,
+      credited: false,
+      depositRequest: adminWalletService.mapDepositRowToRecord(reserved),
+      wallet: walletSummary.wallet,
+    });
+  }
+});
+
+// POST /api/wallet/deposit-requests/:id/verify - Authenticated owner re-checks their own deposit via Verify.ET
+app.post('/api/wallet/deposit-requests/:id/verify', async (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) return res.status(401).json({ error: 'Authentication required.' });
+
+  const dep = adminWalletService.getDepositRequestRawById(req.params.id);
+  if (!dep) return res.status(404).json({ error: 'Deposit request not found.' });
+  if (dep.player_id !== user.id) {
+    adminWalletService.recordManipulatedRequestAlert({
+      playerId: user.id,
+      provider: dep.provider,
+      transactionReference: dep.transaction_reference,
+      endpoint: 'POST /api/wallet/deposit-requests/:id/verify',
+      reason: `User ${user.id} attempted to trigger verification on another player's deposit (${dep.id}).`,
+      metadata: { targetPlayerId: dep.player_id },
+    });
+    saveStateToDisk();
+    return res.status(403).json({ error: 'You are not authorized to verify this deposit request.' });
+  }
+  if (dep.processing_status === 'credited') {
+    const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    return res.json({
+      success: true,
+      credited: true,
+      alreadyApplied: true,
+      depositRequest: adminWalletService.mapDepositRowToRecord(dep),
+      wallet: walletSummary.wallet,
+    });
+  }
+  if (dep.deposit_status === 'DUPLICATE' || dep.deposit_status === 'REJECTED') {
+    return res.status(409).json({
+      error: dep.failure_reason || `Deposit is ${dep.deposit_status} and cannot be re-verified.`,
+      depositRequest: adminWalletService.mapDepositRowToRecord(dep),
+    });
+  }
+
+  const cooldown = adminWalletService.getPlayerDepositCooldown(user.id);
+  if (cooldown.restricted) {
+    const minsLeft = Math.max(1, Math.ceil(cooldown.remainingSeconds / 60));
+    return res.status(429).json({
+      error: `Deposit verification is temporarily paused for ${minsLeft} minute(s): ${
+        cooldown.reason || 'rate limit or repeated verification failures'
+      }.`,
+      code: 'TEMPORARY_DEPOSIT_RESTRICTION',
+      rateLimited: true,
+      retryAfterSeconds: cooldown.remainingSeconds,
+      depositLockedUntil: cooldown.cooldownUntil ?? undefined,
+    });
+  }
+
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  if (!apiKey) {
+    return res.status(503).json({ error: 'Verify.ET verification service is not configured on the backend.' });
+  }
+
+  const method: VerifyEtMethod = String(dep.provider).toLowerCase() === 'cbe' ? 'cbe' : 'telebirr';
+  const baseUrl = getSafeVerifyEtBaseUrl();
+  const declaredEtb = minorToEtb(dep.declared_amount_minor);
+  const snap: SettlementAccountSnapshot | null = dep.receiving_account_number
+    ? {
+        id: dep.receiving_account_id || 'db-snapshot',
+        accountNumber: dep.receiving_account_number,
+        accountName: dep.receiving_account_holder_name || '',
+      }
+    : null;
+
+  try {
+    let apiRes: { ok: boolean; status: number; body: Record<string, unknown> } | null = null;
+    if (dep.verify_et_request_id) {
+      apiRes = await fetchVerifyEtJson(
+        `${baseUrl}/api/verify/${encodeURIComponent(dep.verify_et_request_id)}`,
+        { method: 'GET', headers: { Accept: 'application/json', 'x-api-key': apiKey } }
+      );
+    }
+    if (!apiRes || apiRes.status === 404) {
+      const payload: Record<string, string> =
+        method === 'telebirr'
+          ? {
+              bank: 'telebirr',
+              transactionNumber: dep.transaction_reference,
+              ...(snap ? { settlementAccount: snap.accountNumber } : {}),
+            }
+          : {
+              bank: 'cbe',
+              reference: dep.transaction_reference,
+              ...(snap ? { settlementAccount: snap.accountNumber } : {}),
+            };
+      if (method === 'cbe' && snap && !isUrlLikeInput(dep.transaction_reference)) {
+        const digits = snap.accountNumber.replace(/\D/g, '');
+        if (digits.length === 13) payload.accountNumber = digits;
+        else if (digits.length >= 8) payload.accountSuffix = digits.slice(-8);
+      }
+      apiRes = await fetchVerifyEtJson(`${baseUrl}/api/verify?waitMs=8000`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-api-key': apiKey,
+          'Idempotency-Key': `player-reverify-${dep.id}-${Date.now()}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (!apiRes.ok && apiRes.status !== 202) {
+      const errMsg = extractVerifyEtErrorMessage(apiRes.body) || `Verify.ET returned HTTP ${apiRes.status}.`;
+      return res.status(apiRes.status >= 400 && apiRes.status < 600 ? apiRes.status : 502).json({ error: errMsg });
+    }
+
+    const normalized = normalizeVerifyEtPayload(apiRes.body, dep.transaction_reference);
+    const depVal =
+      normalized.state === 'verified'
+        ? evaluateDepositMatch(normalized, declaredEtb, snap, method)
+        : null;
+
+    const settlement = adminWalletService.applyVerifyEtVerificationResult({
+      depositId: dep.id,
+      playerId: user.id,
+      verifyEtState: normalized.state,
+      requestId: normalized.requestId || dep.verify_et_request_id || null,
+      transactionStatus: normalized.transactionStatus ?? null,
+      processingStatus: normalized.processingStatus ?? null,
+      verifiedAmountEtb: depVal?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+      verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+      providerReference: normalized.transaction?.referenceNumber ?? null,
+      receiverAccount:
+        normalized.transaction?.receiverAccount ??
+        normalized.settlementAccountMatch?.matchedSettlementAccount ??
+        null,
+      receiverName: normalized.transaction?.receiverName ?? null,
+      payerAccount: normalized.transaction?.senderAccount ?? null,
+      payerName: normalized.transaction?.senderName ?? null,
+      settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+      settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+      matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+      matchReason: depVal?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+      failureReason:
+        normalized.state === 'failed'
+          ? normalized.message || 'Verification failed'
+          : depVal && !depVal.canMakeDeposit
+          ? depVal.message
+          : null,
+      rawPayload: apiRes.body,
+      autoCredit: true,
+      actor: { id: user.id, displayName: user.displayName, role: user.role },
+    });
+
+    syncUserBalanceFromDb(user.id);
+    saveStateToDisk();
+    const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    return res.json({
+      success: true,
+      credited: settlement.credited,
+      depositRequest: adminWalletService.mapDepositRowToRecord(settlement.depositRow),
+      wallet: walletSummary.wallet,
+    });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    return res.status(502).json({ error: 'Unable to contact Verify.ET verification service.' });
+  }
+});
+
+// =========================================================================
+// ADMIN WALLET MANAGEMENT ENDPOINTS (Strictly Admin Role Only)
+// =========================================================================
+
+app.get('/api/admin/wallet/overview', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
+  const overview = adminWalletService.getFinancialOverview({ from, to });
+  res.json({ overview });
+});
+
+app.get('/api/admin/wallet/wallets', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const wallets = adminWalletService.listAdminWallets();
+  res.json({ wallets });
+});
+
+app.get('/api/admin/wallet/wallets/:userId/inspect', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const data = adminWalletService.inspectPlayerWallet(req.params.userId);
+    res.json(data);
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message });
+    res.status(500).json({ error: 'Unable to inspect player wallet.' });
+  }
+});
+
+app.patch('/api/admin/wallet/wallets/:userId/status', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const updated = adminWalletService.updatePlayerWalletStatus({
+      userId: req.params.userId,
+      accountStatus: req.body?.accountStatus,
+      phoneNumber: typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : undefined,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    syncUserBalanceFromDb(req.params.userId);
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      'WALLET_STATUS_UPDATED',
+      'player',
+      req.params.userId,
+      `Set wallet account status to ${updated.accountStatus}`,
+      updated.accountStatus === 'active' ? 'info' : 'warning'
+    );
+    saveStateToDisk();
+    res.json({ success: true, wallet: updated });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message });
+    res.status(500).json({ error: 'Unable to update wallet status.' });
+  }
+});
+
+app.post('/api/admin/wallet/:userId/adjust', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const idempotencyKey =
+    (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+    `adm-adj-${req.params.userId}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  try {
+    const direction = req.body?.direction === 'debit' ? 'debit' : 'credit';
+    const result = adminWalletService.adjustBalanceAdmin({
+      userId: req.params.userId,
+      direction,
+      amountEtb: Number(req.body?.amount),
+      reason: String(req.body?.reason || ''),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+      idempotencyKey,
+    });
+    syncUserBalanceFromDb(req.params.userId);
+    if (!result.alreadyApplied) {
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        'admin',
+        'BALANCE_ADJUSTED',
+        'player',
+        req.params.userId,
+        `Wallet ${direction.toUpperCase()} ${Number(req.body?.amount).toFixed(2)} ETB (${result.previousBalance.toFixed(2)} -> ${result.newBalance.toFixed(2)} ETB). Reason: ${String(req.body?.reason || '')}`,
+        'warning'
+      );
+    }
+    saveStateToDisk();
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to adjust wallet balance.' });
+  }
+});
+
+app.post('/api/admin/wallet/:userId/deposit', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const idempotencyKey =
+    (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+    `adm-dep-${req.params.userId}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  try {
+    const result = adminWalletService.recordAdminDirectDeposit({
+      userId: req.params.userId,
+      amountEtb: Number(req.body?.amount),
+      externalReference: typeof req.body?.externalReference === 'string' ? req.body.externalReference : undefined,
+      referenceId: typeof req.body?.referenceId === 'string' ? req.body.referenceId : undefined,
+      description: String(req.body?.description || ''),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+      idempotencyKey,
+    });
+    syncUserBalanceFromDb(req.params.userId);
+    if (!result.alreadyApplied) {
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        'admin',
+        'ADMIN_DIRECT_DEPOSIT',
+        'player',
+        req.params.userId,
+        `Recorded direct deposit ${Number(req.body?.amount).toFixed(2)} ETB (${result.previousBalance.toFixed(2)} -> ${result.newBalance.toFixed(2)} ETB)`,
+        'info'
+      );
+    }
+    saveStateToDisk();
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to record deposit.' });
+  }
+});
+
+app.post('/api/admin/wallet/:userId/refund', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const idempotencyKey =
+    (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+    `adm-ref-${req.params.userId}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+  try {
+    const result = adminWalletService.issueRefundAdmin({
+      userId: req.params.userId,
+      amountEtb: Number(req.body?.amount),
+      referenceId: String(req.body?.referenceId || ''),
+      description: String(req.body?.description || ''),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+      idempotencyKey,
+    });
+    syncUserBalanceFromDb(req.params.userId);
+    if (!result.alreadyApplied) {
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        'admin',
+        'ADMIN_REFUND_ISSUED',
+        'player',
+        req.params.userId,
+        `Issued refund ${Number(req.body?.amount).toFixed(2)} ETB (Ref: ${String(req.body?.referenceId || '')})`,
+        'info'
+      );
+    }
+    saveStateToDisk();
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to issue refund.' });
+  }
+});
+
+app.get('/api/admin/wallet/deposit-requests', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
+  const depositRequests = adminWalletService.listDepositRequestsAdmin({
+    provider: typeof req.query.provider === 'string' ? req.query.provider : 'ALL',
+    status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    playerId: typeof req.query.playerId === 'string' && req.query.playerId !== 'ALL' ? req.query.playerId : undefined,
+    from,
+    to,
+  });
+  const verificationServiceConfigured = Boolean((process.env.VERIFY_ET_API_KEY || '').trim());
+  res.json({ depositRequests, verificationServiceConfigured });
+});
+
+app.post('/api/admin/wallet/deposit-requests/:id/verify', async (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+
+  const dep = adminWalletService.getDepositRequestRawById(req.params.id);
+  if (!dep) {
+    return res.status(404).json({ error: 'Deposit request not found.' });
+  }
+  if (dep.processing_status === 'credited') {
+    const refreshed = adminWalletService.listDepositRequestsAdmin({}).find((d) => d.id === dep.id);
+    return res.json({ success: true, credited: true, depositRequest: refreshed });
+  }
+  if (dep.deposit_status === 'DUPLICATE') {
+    const refreshed = adminWalletService.listDepositRequestsAdmin({}).find((d) => d.id === dep.id);
+    return res.status(409).json({
+      error: 'Duplicate deposit reference cannot be verified or credited.',
+      depositRequest: refreshed,
+    });
+  }
+
+  // If already strictly VERIFIED by Verify.ET with matched active receiver & exact ETB amount, settle atomically
+  if (
+    dep.deposit_status === 'VERIFIED' &&
+    dep.verification_status === 'verified' &&
+    Number(dep.settlement_matched) === 1 &&
+    Number(dep.settlement_ambiguous) !== 1 &&
+    Number(dep.amount_matched) === 1
+  ) {
+    try {
+      const creditRes = adminWalletService.creditVerifiedDeposit({
+        depositId: dep.id,
+        actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+      });
+      syncUserBalanceFromDb(dep.player_id);
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        'admin',
+        'ADMIN_DEPOSIT_VERIFIED_CREDIT',
+        'player',
+        dep.player_id,
+        `Admin settled verified deposit ${dep.id} (Ref: ${dep.transaction_reference})`,
+        'info'
+      );
+      saveStateToDisk();
+      const refreshed = adminWalletService.listDepositRequestsAdmin({}).find((d) => d.id === dep.id);
+      return res.json({ success: true, credited: creditRes.credited, depositRequest: refreshed });
+    } catch (err) {
+      if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message });
+    }
+  }
+
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  if (!apiKey) {
+    return res.status(503).json({ error: 'VERIFY_ET_API_KEY is not configured on the backend.' });
+  }
+
+  const method: VerifyEtMethod = String(dep.provider).toLowerCase() === 'cbe' ? 'cbe' : 'telebirr';
+  const baseUrl = getSafeVerifyEtBaseUrl();
+  const declaredEtb = minorToEtb(dep.declared_amount_minor);
+  const snapshot: SettlementAccountSnapshot | null = dep.receiving_account_number
+    ? {
+        id: dep.receiving_account_id || 'db-snapshot',
+        accountNumber: dep.receiving_account_number,
+        accountName: dep.receiving_account_holder_name || '',
+      }
+    : null;
+
+  try {
+    let apiRes: { ok: boolean; status: number; body: Record<string, unknown> } | null = null;
+    if (dep.verify_et_request_id) {
+      apiRes = await fetchVerifyEtJson(`${baseUrl}/api/verify/${encodeURIComponent(dep.verify_et_request_id)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json', 'x-api-key': apiKey },
+      });
+    }
+    if (!apiRes || apiRes.status === 404) {
+      const payload: Record<string, string> =
+        method === 'telebirr'
+          ? {
+              bank: 'telebirr',
+              transactionNumber: dep.transaction_reference,
+              ...(snapshot ? { settlementAccount: snapshot.accountNumber } : {}),
+            }
+          : {
+              bank: 'cbe',
+              reference: dep.transaction_reference,
+              ...(snapshot ? { settlementAccount: snapshot.accountNumber } : {}),
+            };
+      if (method === 'cbe' && snapshot && !isUrlLikeInput(dep.transaction_reference)) {
+        const digits = snapshot.accountNumber.replace(/\D/g, '');
+        if (digits.length === 13) payload.accountNumber = digits;
+        else if (digits.length >= 8) payload.accountSuffix = digits.slice(-8);
+      }
+      apiRes = await fetchVerifyEtJson(`${baseUrl}/api/verify?waitMs=8000`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-api-key': apiKey,
+          'Idempotency-Key': `adm-verify-${dep.id}-${Date.now()}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (!apiRes.ok && apiRes.status !== 202) {
+      const errMsg = extractVerifyEtErrorMessage(apiRes.body) || `Verify.ET returned HTTP ${apiRes.status}.`;
+      safeEmitFinancialNotification({
+        audience: 'admin',
+        category: 'DEPOSIT',
+        eventType: 'ADMIN_DEPOSIT_VERIFICATION_FAILED',
+        severity: 'warning',
+        title: 'Verify.ET check returned error',
+        message: `Verify.ET check for deposit ${dep.id} (Ref: ${dep.transaction_reference}) returned HTTP ${apiRes.status}: ${errMsg}`,
+        amountETB: minorToEtb(dep.declared_amount_minor),
+        relatedEntityType: 'deposit',
+        relatedEntityId: dep.id,
+        referenceId: dep.transaction_reference,
+        dedupeKey: `admin:adm_verify_err:${dep.id}:${apiRes.status}`,
+      });
+      return res.status(apiRes.status >= 400 && apiRes.status < 600 ? apiRes.status : 502).json({ error: errMsg });
+    }
+
+    const normalized = normalizeVerifyEtPayload(apiRes.body, dep.transaction_reference);
+    const depVal =
+      normalized.state === 'verified'
+        ? evaluateDepositMatch(normalized, declaredEtb, snapshot, method)
+        : null;
+
+    const settlement = adminWalletService.applyVerifyEtVerificationResult({
+      depositId: dep.id,
+      verifyEtState: normalized.state,
+      requestId: normalized.requestId || dep.verify_et_request_id || null,
+      transactionStatus: normalized.transactionStatus ?? null,
+      processingStatus: normalized.processingStatus ?? null,
+      verifiedAmountEtb: depVal?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+      verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+      providerReference: normalized.transaction?.referenceNumber ?? null,
+      receiverAccount:
+        normalized.transaction?.receiverAccount ??
+        normalized.settlementAccountMatch?.matchedSettlementAccount ??
+        null,
+      receiverName: normalized.transaction?.receiverName ?? null,
+      payerAccount: normalized.transaction?.senderAccount ?? null,
+      payerName: normalized.transaction?.senderName ?? null,
+      settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+      settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+      matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+      matchReason: depVal?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+      failureReason:
+        normalized.state === 'failed'
+          ? normalized.message || 'Verification failed'
+          : depVal && !depVal.canMakeDeposit
+          ? depVal.message
+          : null,
+      rawPayload: apiRes.body,
+      autoCredit: true,
+      actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+
+    if (settlement.credited) {
+      syncUserBalanceFromDb(dep.player_id);
+    }
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      'ADMIN_DEPOSIT_VERIFY_CHECK',
+      'player',
+      dep.player_id,
+      `Admin ran Verify.ET verification on deposit ${dep.id}: status=${settlement.depositStatus}, credited=${settlement.credited}`,
+      settlement.credited ? 'info' : 'warning'
+    );
+    saveStateToDisk();
+
+    const refreshed = adminWalletService.listDepositRequestsAdmin({}).find((d) => d.id === dep.id);
+    res.json({ success: true, credited: settlement.credited, depositRequest: refreshed });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message });
+    res.status(502).json({ error: 'Unable to contact Verify.ET verification service.' });
+  }
+});
+
+app.post('/api/admin/wallet/deposit-requests/:id/manual-review', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const decision = req.body?.decision;
+  if (!['reject', 'flag_review', 'approve_exception'].includes(decision)) {
+    return res.status(400).json({ error: 'Decision must be reject, flag_review, or approve_exception.' });
+  }
+  try {
+    const out = adminWalletService.manualReviewDeposit({
+      depositId: req.params.id,
+      decision,
+      reason: String(req.body?.reason || ''),
+      externalEvidenceRef: typeof req.body?.externalEvidenceRef === 'string' ? req.body.externalEvidenceRef : undefined,
+      confirmAuditedOverride: Boolean(req.body?.confirmAuditedOverride),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    if (out.credited) {
+      syncUserBalanceFromDb(out.playerId);
+    }
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      `DEPOSIT_MANUAL_REVIEW_${String(decision).toUpperCase()}`,
+      'player',
+      out.playerId,
+      `Manual review (${decision}) on deposit ${out.depositId}: ${String(req.body?.reason || '')}`,
+      decision === 'approve_exception' ? 'critical' : 'warning'
+    );
+    saveStateToDisk();
+    const refreshed = adminWalletService.listDepositRequestsAdmin({}).find((d) => d.id === out.depositId);
+    res.json({ success: true, ...out, depositRequest: refreshed });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Failed to record manual review.' });
+  }
+});
+
+app.post('/api/admin/wallet/deposits/reconcile', async (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const apiKey = (process.env.VERIFY_ET_API_KEY || '').trim();
+  const baseUrl = getSafeVerifyEtBaseUrl();
+  const pendingRows = adminWalletService
+    .listDepositRequestsAdmin({})
+    .filter((d) => ['PENDING', 'VERIFYING', 'MANUAL_REVIEW', 'REQUIRES_REVIEW'].includes(d.status));
+
+  let processed = 0;
+  let completedCount = 0;
+  let requiresReviewCount = 0;
+
+  if (apiKey) {
+    for (const d of pendingRows.slice(0, 20)) {
+      if (!d.verifyEtRequestId) {
+        requiresReviewCount++;
+        continue;
+      }
+      try {
+        const pollRes = await fetchVerifyEtJson(
+          `${baseUrl}/api/verify/${encodeURIComponent(d.verifyEtRequestId)}`,
+          { method: 'GET', headers: { Accept: 'application/json', 'x-api-key': apiKey } }
+        );
+        processed++;
+        if (pollRes.ok || pollRes.status === 202) {
+          const method: VerifyEtMethod = d.provider === 'CBE' ? 'cbe' : 'telebirr';
+          const normalized = normalizeVerifyEtPayload(pollRes.body, d.confirmedReferenceId);
+          const snap: SettlementAccountSnapshot | null = d.receivingAccountNumber
+            ? { id: d.receivingAccountId, accountNumber: d.receivingAccountNumber, accountName: d.receivingAccountHolderName }
+            : null;
+          const depVal =
+            normalized.state === 'verified'
+              ? evaluateDepositMatch(normalized, d.requestedAmount, snap, method)
+              : null;
+
+          const settlement = adminWalletService.applyVerifyEtVerificationResult({
+            depositId: d.id,
+            playerId: d.userId,
+            verifyEtState: normalized.state,
+            requestId: d.verifyEtRequestId,
+            transactionStatus: normalized.transactionStatus ?? null,
+            processingStatus: normalized.processingStatus ?? null,
+            verifiedAmountEtb: depVal?.verifiedAmount ?? parseNumericAmount(normalized.transaction?.amount),
+            verifiedCurrency: normalized.transaction?.currency ?? 'ETB',
+            providerReference: normalized.transaction?.referenceNumber ?? null,
+            receiverAccount: normalized.transaction?.receiverAccount ?? null,
+            receiverName: normalized.transaction?.receiverName ?? null,
+            payerAccount: normalized.transaction?.senderAccount ?? null,
+            payerName: normalized.transaction?.senderName ?? null,
+            settlementMatched: normalized.settlementAccountMatch?.matched ?? null,
+            settlementAmbiguous: normalized.settlementAccountMatch?.ambiguous ?? null,
+            matchedSettlementAccount: normalized.settlementAccountMatch?.matchedSettlementAccount ?? null,
+            matchReason: depVal?.message ?? normalized.settlementAccountMatch?.reason ?? null,
+            failureReason:
+              normalized.state === 'failed'
+                ? normalized.message || 'Verification failed'
+                : depVal && !depVal.canMakeDeposit
+                ? depVal.message
+                : null,
+            rawPayload: pollRes.body,
+            autoCredit: true,
+            actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+          });
+          if (settlement.credited) syncUserBalanceFromDb(d.userId);
+          if (settlement.depositStatus === 'VERIFIED') completedCount++;
+          else if (settlement.depositStatus !== 'PENDING') requiresReviewCount++;
+        }
+      } catch {
+        requiresReviewCount++;
+      }
+    }
+  }
+
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    'admin',
+    'ADMIN_DEPOSIT_RECONCILE',
+    'settings',
+    'deposits',
+    `Reconciled ${processed} pending deposits (${completedCount} verified, ${requiresReviewCount} flagged/failed).`,
+    'info'
+  );
+  saveStateToDisk();
+
+  res.json({
+    success: true,
+    summary: {
+      scanned: pendingRows.length,
+      processed,
+      completedCount,
+      requiresReviewCount,
+    },
+  });
+});
+
+app.get('/api/admin/wallet/withdrawals', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const withdrawals = adminWalletService.listAdminWithdrawals({
+    status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    provider: typeof req.query.provider === 'string' ? req.query.provider : 'ALL',
+  });
+  res.json({ withdrawals });
+});
+
+app.post('/api/admin/wallet/withdrawals/:id/:action', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const action = req.params.action as 'review' | 'approve' | 'processing' | 'complete' | 'reject' | 'fail';
+  if (!['review', 'approve', 'processing', 'complete', 'reject', 'fail'].includes(action)) {
+    return res.status(400).json({ error: 'Invalid withdrawal transition action.' });
+  }
+  const idempotencyKey =
+    typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()
+      ? req.headers['idempotency-key'].trim()
+      : undefined;
+
+  try {
+    const out = adminWalletService.transitionWithdrawal({
+      withdrawalId: req.params.id,
+      action,
+      actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+      outgoingPaymentRef:
+        typeof req.body?.outgoingPaymentRef === 'string'
+          ? req.body.outgoingPaymentRef
+          : typeof req.body?.outgoingTelebirrRef === 'string'
+          ? req.body.outgoingTelebirrRef
+          : undefined,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      idempotencyKey,
+    });
+    syncUserBalanceFromDb(out.withdrawal.userId);
+    if (!out.alreadyApplied) {
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        'admin',
+        `WITHDRAWAL_${action.toUpperCase()}`,
+        'player',
+        out.withdrawal.userId,
+        `Withdrawal ${out.withdrawal.id} -> ${out.withdrawal.status} (${out.withdrawal.amount.toFixed(2)} ETB)`,
+        action === 'reject' || action === 'fail' ? 'warning' : 'info'
+      );
+      saveStateToDisk();
+    }
+    res.json({ success: true, ...out });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to transition withdrawal.' });
+  }
+});
+
+app.get('/api/admin/wallet/transactions', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
+  const page = typeof req.query.page === 'string' && req.query.page ? Number(req.query.page) : 1;
+  const pageSize =
+    typeof req.query.pageSize === 'string' && req.query.pageSize
+      ? Number(req.query.pageSize)
+      : typeof req.query.limit === 'string' && req.query.limit
+      ? Number(req.query.limit)
+      : 50;
+
+  const result = adminWalletService.queryAdminLedger({
+    type: typeof req.query.type === 'string' ? req.query.type : 'ALL',
+    status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+    direction: typeof req.query.direction === 'string' ? req.query.direction : 'ALL',
+    userId: typeof req.query.userId === 'string' ? req.query.userId : 'ALL',
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    from,
+    to,
+    page,
+    pageSize,
+  });
+  res.json(result);
+});
+
+app.get('/api/admin/wallet/transactions/:id', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const tx = adminWalletService.getLedgerTransactionById(req.params.id);
+  if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
+  res.json({ transaction: tx });
+});
+
+app.get('/api/admin/wallet/receiving-accounts', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  res.json({ accounts: adminWalletService.listReceivingAccounts() });
+});
+
+app.post('/api/admin/wallet/receiving-accounts', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+
+  const provRaw = String(req.body?.provider || '').toUpperCase();
+  const provider: DepositProvider = provRaw === 'CBE' ? 'CBE' : 'TELEBIRR';
+  const method: VerifyEtMethod = provider === 'CBE' ? 'cbe' : 'telebirr';
+  const validation = validateReceivingAccountInput(
+    method,
+    req.body?.accountNumber,
+    req.body?.accountHolderName
+  );
+  if (!validation.valid || !validation.accountNumber || !validation.accountName) {
+    return res.status(400).json({ error: validation.error || 'Invalid receiving account.' });
+  }
+
+  const newAccount: ReceivingAccountConfig = {
+    id: `recv-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+    method,
+    accountNumber: validation.accountNumber,
+    accountName: validation.accountName,
+    isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true,
+    createdAt: Date.now(),
+  };
+
+  const isAuthorized = req.body?.isAuthorized !== undefined ? Boolean(req.body.isAuthorized) : true;
+  const saved = adminWalletService.upsertReceivingAccount({
+    id: newAccount.id,
+    provider,
+    accountNumber: newAccount.accountNumber,
+    accountHolderName: newAccount.accountName,
+    accountLabel: typeof req.body?.accountLabel === 'string' ? req.body.accountLabel.trim() : undefined,
+    isActive: newAccount.isActive,
+    isAuthorized,
+    createdAt: newAccount.createdAt,
+  });
+
+  receivingAccounts.unshift({ ...newAccount, isActive: saved.isActive && saved.isAuthorized });
+  logAuditEvent(
+    auth.caller!.id,
+    auth.caller!.displayName,
+    'admin',
+    'PAYMENT_ACCOUNT_ADDED',
+    'settings',
+    saved.id,
+    `Added ${provider} receiving account ${saved.accountNumber} (${saved.accountHolderName})`,
+    'info'
+  );
+  saveStateToDisk();
+  res.status(201).json({ success: true, account: saved });
+});
+
+app.patch('/api/admin/wallet/receiving-accounts/:id', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+
+  const existing = adminWalletService.listReceivingAccounts().find((a) => a.id === req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Receiving account not found.' });
+
+  const method: VerifyEtMethod = existing.provider === 'CBE' ? 'cbe' : 'telebirr';
+  const nextNumber = req.body?.accountNumber !== undefined ? req.body.accountNumber : existing.accountNumber;
+  const nextHolder = req.body?.accountHolderName !== undefined ? req.body.accountHolderName : existing.accountHolderName;
+  const validation = validateReceivingAccountInput(method, nextNumber, nextHolder);
+  if (!validation.valid || !validation.accountNumber || !validation.accountName) {
+    return res.status(400).json({ error: validation.error || 'Invalid receiving account.' });
+  }
+
+  const nextActive = typeof req.body?.isActive === 'boolean' ? req.body.isActive : existing.isActive;
+  const nextAuth = typeof req.body?.isAuthorized === 'boolean' ? req.body.isAuthorized : existing.isAuthorized;
+
+  const saved = adminWalletService.upsertReceivingAccount({
+    id: existing.id,
+    provider: existing.provider,
+    accountNumber: validation.accountNumber,
+    accountHolderName: validation.accountName,
+    accountLabel: req.body?.accountLabel !== undefined ? String(req.body.accountLabel || '') : existing.accountLabel,
+    isActive: nextActive,
+    isAuthorized: nextAuth,
+    createdAt: existing.createdAt,
+    updatedAt: Date.now(),
+  });
+
+  const memIdx = receivingAccounts.findIndex((a) => a.id === existing.id);
+  const memItem: ReceivingAccountConfig = {
+    id: saved.id,
+    method,
+    accountNumber: saved.accountNumber,
+    accountName: saved.accountHolderName,
+    isActive: saved.isActive && saved.isAuthorized,
+    createdAt: saved.createdAt,
+    updatedAt: saved.updatedAt,
+  };
+  if (memIdx >= 0) receivingAccounts[memIdx] = memItem;
+  else receivingAccounts.unshift(memItem);
+
+  saveStateToDisk();
+  res.json({ success: true, account: saved });
+});
+
+app.get('/api/admin/wallet/settings', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  res.json({ settings: adminWalletService.getPaymentSettings() });
+});
+
+app.post('/api/admin/wallet/settings', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const settings = adminWalletService.savePaymentSettings(req.body || {}, {
+      id: auth.caller!.id,
+      displayName: auth.caller!.displayName,
+      role: 'admin',
+    });
+    paymentMethodSettings.telebirr = {
+      enabled: settings.telebirrEnabled,
+      updatedAt: settings.updatedAt,
     };
-  });
+    paymentMethodSettings.cbe = {
+      enabled: settings.cbeEnabled,
+      updatedAt: settings.updatedAt,
+    };
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      'PAYMENT_SETTINGS_UPDATED',
+      'settings',
+      'default',
+      `Updated payment & fraud settings (Deposits=${settings.depositsEnabled}, Telebirr=${settings.telebirrEnabled}, CBE=${settings.cbeEnabled}, Withdrawals=${settings.withdrawalsEnabled}, RateLimit=${settings.verifyRateLimitPerMin}/min ${settings.verifyRateLimitPerHour}/hr)`,
+      'info'
+    );
+    saveStateToDisk();
+    res.json({ success: true, settings, methods: paymentMethodSettings });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    res.status(500).json({ error: 'Unable to save payment settings.' });
+  }
+});
 
+app.get('/api/admin/wallet/reports', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const period =
+    req.query.period === 'monthly' || req.query.period === 'weekly'
+      ? (req.query.period as FinancialReportPeriod)
+      : 'daily';
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
+  const transactionType =
+    typeof req.query.transactionType === 'string' && req.query.transactionType
+      ? req.query.transactionType
+      : 'ALL';
+  const report = adminWalletService.generateFinancialReport({ period, from, to, transactionType });
+  res.json(report);
+});
+
+app.get('/api/admin/wallet/reconciliation', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  res.json({ report: adminWalletService.runFinancialReconciliation(false) });
+});
+
+app.post('/api/admin/wallet/reconciliation/run', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const checkExternal = Boolean(req.body?.checkExternalReservations);
+  const report = adminWalletService.runFinancialReconciliation(checkExternal, true);
+  recordPaymentAuditEvent({
+    actorId: auth.caller!.id,
+    actorName: auth.caller!.displayName,
+    actorRole: 'admin',
+    eventType: 'FINANCIAL_RECONCILIATION_RUN',
+    details: `Read-only reconciliation completed (${report.overallStatus}): ${report.totalDiscrepancies} discrepancy(ies) (${report.criticalCount} critical, ${report.warningCount} warning). No wallet balances modified.`,
+    metadata: {
+      reconciliationId: report.id,
+      overallStatus: report.overallStatus,
+      totalDiscrepancies: report.totalDiscrepancies,
+      criticalCount: report.criticalCount,
+      warningCount: report.warningCount,
+      reason: 'Administrator triggered read-only financial reconciliation',
+    },
+    severity: report.criticalCount > 0 ? 'critical' : report.warningCount > 0 ? 'warning' : 'info',
+  });
+  res.json({ report });
+});
+
+app.get('/api/admin/wallet/audit-logs', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 250;
+  const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+  const severity = typeof req.query.severity === 'string' ? req.query.severity : undefined;
+  const action = typeof req.query.action === 'string' ? req.query.action : undefined;
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
   res.json({
-    success: true,
-    deposits: list,
+    logs: adminWalletService.listFinancialAuditLogs({ limit, search, severity, action, from, to }),
   });
 });
 
-// Admin manually approves a flagged deposit
-app.post('/api/admin/financial/deposits/:id/approve', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
+app.get('/api/admin/wallet/export', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
 
-  const result = await WalletLedgerService.adminApproveDeposit(
-    req.params.id,
-    auth.caller.id,
-    req.body?.note
-  );
-
-  if (!result.success) {
-    return res.status(result.httpStatus || 400).json(result);
-  }
-
-  if (result.wallet) {
-    const owner = users.get(result.wallet.userId);
-    if (owner) {
-      owner.balance = result.wallet.availableBalance;
+  const escapeCsvCell = (val: string | number | undefined | null): string => {
+    if (val === undefined || val === null) return '';
+    if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
+    let str = String(val);
+    if (/^[=+\-@\t\r]/.test(str) && !/^-?\d+(?:\.\d+)?$/.test(str.trim())) {
+      str = `'${str}`;
     }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: result.wallet.userId,
-      wallet: result.wallet,
-      transaction: result.transaction,
-      deposit: result.deposit,
-    });
-  }
-  if (result.deposit) {
-    broadcastEvent('DEPOSIT_UPDATED', {
-      userId: result.deposit.userId,
-      deposit: result.deposit,
-      statusCode: result.statusCode,
-    });
-  }
-  saveStateToDisk();
-
-  return res.json(result);
-});
-
-// Admin manually rejects a flagged/unverified deposit
-app.post('/api/admin/financial/deposits/:id/reject', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const result = await WalletLedgerService.adminRejectDeposit(
-    req.params.id,
-    auth.caller.id,
-    req.body?.reason
-  );
-
-  if (!result.success) {
-    return res.status(result.httpStatus || 400).json(result);
-  }
-
-  if (result.deposit) {
-    broadcastEvent('DEPOSIT_UPDATED', {
-      userId: result.deposit.userId,
-      deposit: result.deposit,
-      statusCode: result.statusCode,
-    });
-  }
-  saveStateToDisk();
-
-  return res.json(result);
-});
-
-// Get system-wide transaction ledger (audit view)
-app.get('/api/admin/financial/transactions', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const limit = parseInt(req.query.limit as string, 10) || 100;
-  const userIdFilter = req.query.userId as string;
-
-  const allTxs = userIdFilter
-    ? WalletLedgerService.getTransactions(userIdFilter, limit)
-    : WalletLedgerService.getAllTransactions(limit);
-
-  res.json({
-    success: true,
-    transactions: allTxs,
-  });
-});
-
-// Get financial audit logs
-app.get('/api/admin/financial/audit-logs', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const logs = WalletLedgerService.getAuditLogs(150);
-  res.json({
-    success: true,
-    logs,
-  });
-});
-
-// Wallet & ledger reconciliation endpoint
-app.get('/api/admin/financial/reconciliation', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const reconciliation = WalletLedgerService.reconcileWallets();
-  res.json({
-    success: true,
-    reconciliation,
-  });
-});
-
-// Financial report summary endpoint with optional ?from=&to= timestamps
-app.get('/api/admin/financial/reports', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const rawFrom = req.query.from as string | undefined;
-  const rawTo = req.query.to as string | undefined;
-  const fromDate = rawFrom ? Number(rawFrom) : undefined;
-  const toDate = rawTo ? Number(rawTo) : undefined;
-
-  const report = WalletLedgerService.getFinancialReport(
-    fromDate && !isNaN(fromDate) ? fromDate : undefined,
-    toDate && !isNaN(toDate) ? toDate : undefined
-  );
-  res.json({
-    success: true,
-    report,
-  });
-});
-
-// Get Telebirr receiving account & payment settings (Admin)
-app.get('/api/admin/financial/telebirr-config', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  res.json({
-    success: true,
-    config: WalletLedgerService.getTelebirrConfig(),
-  });
-});
-
-// Update Telebirr receiving account & payment limits/availability settings (Admin only)
-app.post('/api/admin/financial/telebirr-config', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const result = WalletLedgerService.updateTelebirrConfig(req.body || {}, auth.caller.id);
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  saveStateToDisk();
-  broadcastEvent('TELEBIRR_CONFIG_UPDATED', result.config);
-
-  res.json(result);
-});
-
-// Get payment provider status and configurations (safe: no secret API keys returned)
-app.get('/api/admin/financial/provider-config', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const providers = paymentProviderRegistry.listProviders();
-  res.json({
-    success: true,
-    providers,
-  });
-});
-
-// Update payment provider configuration (enable/disable or set default without exposing or storing secrets)
-app.post('/api/admin/financial/provider-config/:providerId', (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const providerId = req.params.providerId;
-  const { isEnabled, isDefault } = req.body;
-  const updated = paymentProviderRegistry.updateConfig(providerId, { isEnabled, isDefault });
-  if (!updated) {
-    return res.status(404).json({ error: `Payment provider '${providerId}' not found.` });
-  }
-
-  saveStateToDisk();
-  res.json({
-    success: true,
-    provider: updated,
-    providers: paymentProviderRegistry.listProviders(),
-  });
-});
-
-// Admin manual balance adjustment
-app.post('/api/admin/financial/adjust-balance', async (req: Request, res: Response) => {
-  const auth = verifyFinancialAdminAuthorization(req);
-  if (!auth.authorized || !auth.caller) {
-    return res.status(auth.statusCode).json({ error: auth.error });
-  }
-
-  const { targetUserId, amount, type, reason } = req.body;
-  if (!targetUserId || !amount || !type || !reason) {
-    return res.status(400).json({ error: 'targetUserId, amount, type (ADMIN_CREDIT/ADMIN_DEBIT), and reason are required.' });
-  }
-
-  const result = await WalletLedgerService.adminAdjustBalance(
-    targetUserId,
-    parseFloat(amount),
-    type,
-    auth.caller.id,
-    reason
-  );
-
-  if (!result.success) {
-    return res.status(400).json(result);
-  }
-
-  if (result.wallet) {
-    const user = users.get(targetUserId);
-    if (user) {
-      user.balance = result.wallet.availableBalance;
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+      return `"${str.replace(/"/g, '""')}"`;
     }
-    broadcastEvent('WALLET_UPDATED', {
-      userId: targetUserId,
-      wallet: result.wallet,
+    return str;
+  };
+  const makeCsv = (headers: string[], rows: Array<Array<string | number | undefined | null>>) =>
+    [headers.map(escapeCsvCell).join(','), ...rows.map((r) => r.map(escapeCsvCell).join(','))].join('\n');
+
+  const dataset = String(req.query.dataset || 'transactions').toLowerCase();
+  const from = typeof req.query.from === 'string' && req.query.from ? Number(req.query.from) : undefined;
+  const to = typeof req.query.to === 'string' && req.query.to ? Number(req.query.to) : undefined;
+  const dateStamp = new Date().toISOString().slice(0, 10);
+
+  let csv = '';
+  let filename = `bingo-${dataset}-${dateStamp}.csv`;
+
+  if (dataset === 'reports') {
+    const period =
+      req.query.period === 'monthly' || req.query.period === 'weekly'
+        ? (req.query.period as FinancialReportPeriod)
+        : 'daily';
+    const transactionType =
+      typeof req.query.transactionType === 'string' ? req.query.transactionType : 'ALL';
+    const report = adminWalletService.generateFinancialReport({ period, from, to, transactionType });
+    filename = `bingo-financial-report-${period}-${transactionType.toLowerCase()}-${dateStamp}.csv`;
+    csv = makeCsv(
+      [
+        'Period Key',
+        'Period Label',
+        'Transaction Type Filter',
+        'Deposits Count',
+        'Deposits Total (ETB)',
+        'Telebirr Deposits (ETB)',
+        'CBE Deposits (ETB)',
+        'Withdrawals Paid Count',
+        'Withdrawals Paid (ETB)',
+        'Bingo Prizes Count',
+        'Bingo Prizes (ETB)',
+        'Entry Fees Count',
+        'Entry Fees (ETB)',
+        'Refunds (ETB)',
+        'Adjustment Credits (ETB)',
+        'Adjustment Debits (ETB)',
+        'Net Adjustments (ETB)',
+        'Net Cashflow (ETB)',
+        'House Gaming Margin (ETB)',
+      ],
+      report.buckets.map((b) => [
+        b.periodKey,
+        b.label,
+        report.transactionType || 'ALL',
+        b.depositsCount,
+        b.depositsETB.toFixed(2),
+        b.telebirrDepositsETB.toFixed(2),
+        b.cbeDepositsETB.toFixed(2),
+        b.withdrawalsPaidCount,
+        b.withdrawalsPaidETB.toFixed(2),
+        b.bingoPrizesCount,
+        b.bingoPrizesETB.toFixed(2),
+        b.entryFeesCount ?? 0,
+        (b.entryFeesETB ?? 0).toFixed(2),
+        b.refundsETB.toFixed(2),
+        (b.adjustmentCreditsETB ?? 0).toFixed(2),
+        (b.adjustmentDebitsETB ?? 0).toFixed(2),
+        b.adjustmentsNetETB.toFixed(2),
+        b.netCashflowETB.toFixed(2),
+        (b.houseGamingMarginETB ?? 0).toFixed(2),
+      ])
+    );
+  } else if (dataset === 'reconciliation') {
+    const report = adminWalletService.runFinancialReconciliation(false);
+    filename = `bingo-reconciliation-${dateStamp}.csv`;
+    csv = makeCsv(
+      [
+        'Discrepancy ID',
+        'Category',
+        'Severity',
+        'Code',
+        'Entity Type',
+        'Entity ID',
+        'Player ID',
+        'Expected',
+        'Actual',
+        'Description',
+        'Recommended Action',
+      ],
+      report.discrepancies.map((d) => [
+        d.id,
+        d.category,
+        d.severity,
+        d.code,
+        d.entityType,
+        d.entityId,
+        d.userId || '',
+        d.expected,
+        d.actual,
+        d.description,
+        d.recommendedAction,
+      ])
+    );
+  } else if (dataset === 'audit_logs') {
+    const logs = adminWalletService.listFinancialAuditLogs({
+      limit: 1000,
+      search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      severity: typeof req.query.severity === 'string' ? req.query.severity : undefined,
+      action: typeof req.query.action === 'string' ? req.query.action : undefined,
+      from,
+      to,
     });
+    filename = `bingo-financial-audit-logs-${dateStamp}.csv`;
+    csv = makeCsv(
+      [
+        'Audit ID',
+        'Timestamp',
+        'Actor ID',
+        'Actor Name',
+        'Actor Role',
+        'Severity',
+        'Action',
+        'Affected Player ID',
+        'Affected Player Name',
+        'Amount (ETB)',
+        'Before Balance (ETB)',
+        'After Balance (ETB)',
+        'Reference ID',
+        'Reason',
+        'Details',
+      ],
+      logs.map((l) => [
+        l.id,
+        new Date(l.timestamp).toISOString(),
+        l.actorId,
+        l.actorName,
+        l.actorRole,
+        l.severity,
+        l.action,
+        l.affectedPlayerId || '',
+        l.affectedPlayerName || '',
+        l.amountETB !== undefined ? l.amountETB.toFixed(2) : '',
+        l.previousBalanceETB !== undefined ? l.previousBalanceETB.toFixed(2) : '',
+        l.newBalanceETB !== undefined ? l.newBalanceETB.toFixed(2) : '',
+        l.referenceId || l.entityId || '',
+        l.reason || '',
+        l.details,
+      ])
+    );
+  } else {
+    // Full filtered ledger export (up to 5000 rows, across all pages)
+    const ledgerRes = adminWalletService.queryAdminLedger({
+      type: typeof req.query.type === 'string' ? req.query.type : 'ALL',
+      status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+      direction: typeof req.query.direction === 'string' ? req.query.direction : 'ALL',
+      userId: typeof req.query.userId === 'string' ? req.query.userId : 'ALL',
+      search: typeof req.query.search === 'string' ? req.query.search : '',
+      from,
+      to,
+      page: 1,
+      pageSize: 5000,
+    });
+    filename = `bingo-transactions-ledger-${dateStamp}.csv`;
+    csv = makeCsv(
+      [
+        'Transaction ID',
+        'Timestamp',
+        'Player ID',
+        'Username',
+        'Display Name',
+        'Type',
+        'Direction',
+        'Currency',
+        'Status',
+        'Amount (ETB)',
+        'Previous Available (ETB)',
+        'New Available (ETB)',
+        'Previous Reserved (ETB)',
+        'New Reserved (ETB)',
+        'Reference Type',
+        'Reference ID',
+        'External Reference',
+        'Responsible Actor',
+        'Description',
+      ],
+      ledgerRes.transactions.map((tx) => [
+        tx.id,
+        new Date(tx.createdAt).toISOString(),
+        tx.userId,
+        tx.username,
+        tx.userDisplayName,
+        tx.type,
+        (tx.direction || 'credit').toUpperCase(),
+        tx.currency || 'ETB',
+        tx.status,
+        tx.amount.toFixed(2),
+        tx.previousBalance.toFixed(2),
+        tx.newBalance.toFixed(2),
+        tx.previousReservedBalance.toFixed(2),
+        tx.newReservedBalance.toFixed(2),
+        tx.referenceType,
+        tx.referenceId,
+        tx.externalReference || '',
+        tx.actorName || tx.actorId || 'system',
+        tx.description,
+      ])
+    );
   }
 
-  saveStateToDisk();
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(csv);
+});
 
-  res.json(result);
+app.get('/api/admin/wallet/fraud-monitoring', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const summary = adminWalletService.listFraudMonitoringData({
+    status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+    alertType: typeof req.query.alertType === 'string' ? req.query.alertType : 'ALL',
+    search: typeof req.query.search === 'string' ? req.query.search : '',
+    limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : 250,
+  });
+  res.json({ monitoring: summary });
+});
+
+app.post('/api/admin/wallet/fraud-alerts/:id/review', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const action = req.body?.action;
+  if (!['review', 'escalate', 'resolve', 'dismiss'].includes(action)) {
+    return res.status(400).json({ error: 'Action must be review, escalate, resolve, or dismiss.' });
+  }
+  try {
+    const alert = adminWalletService.reviewFraudAlert({
+      alertId: req.params.id,
+      action,
+      note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+      confirmAction: Boolean(req.body?.confirmAction),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      `FRAUD_ALERT_${String(action).toUpperCase()}`,
+      'settings',
+      alert.id,
+      `Admin ${action}ed fraud alert ${alert.id} (${alert.alertType})`,
+      action === 'escalate' ? 'critical' : 'info'
+    );
+    saveStateToDisk();
+    res.json({ success: true, alert });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    res.status(500).json({ error: 'Unable to update fraud alert.' });
+  }
+});
+
+app.post('/api/admin/wallet/fraud-players/:userId/cooldown', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const minutes = Number(req.body?.minutes ?? 0);
+    const wallet = adminWalletService.setPlayerDepositCooldown({
+      userId: req.params.userId,
+      minutes,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      minutes > 0 ? 'DEPOSIT_COOLDOWN_SET' : 'DEPOSIT_COOLDOWN_CLEARED',
+      'player',
+      req.params.userId,
+      minutes > 0
+        ? `Applied ${minutes}-minute temporary deposit restriction`
+        : 'Cleared temporary deposit restriction',
+      minutes > 0 ? 'warning' : 'info'
+    );
+    saveStateToDisk();
+    res.json({ success: true, wallet });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    res.status(500).json({ error: 'Unable to update temporary deposit restriction.' });
+  }
+});
+
+app.post('/api/admin/wallet/risk/players/:userId/restrict', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const wallet = adminWalletService.applyPlayerFinancialRestriction({
+      userId: req.params.userId,
+      scope: req.body?.scope,
+      reason: String(req.body?.reason || ''),
+      expiresAt: req.body?.expiresAt ?? null,
+      durationMinutes: req.body?.durationMinutes ?? null,
+      confirmAction: Boolean(req.body?.confirmAction),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    saveStateToDisk();
+    res.json({ success: true, wallet });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to apply financial restriction.' });
+  }
+});
+
+app.post('/api/admin/wallet/risk/players/:userId/unrestrict', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const wallet = adminWalletService.clearPlayerFinancialRestriction({
+      userId: req.params.userId,
+      reason: String(req.body?.reason || ''),
+      confirmAction: Boolean(req.body?.confirmAction),
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    saveStateToDisk();
+    res.json({ success: true, wallet });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to remove financial restriction.' });
+  }
+});
+
+app.post('/api/admin/wallet/risk/players/:userId/escalate', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const wallet = adminWalletService.escalatePlayerRisk({
+      userId: req.params.userId,
+      reason: String(req.body?.reason || ''),
+      confirmAction: Boolean(req.body?.confirmAction),
+      alertId: typeof req.body?.alertId === 'string' ? req.body.alertId : undefined,
+      applyTempRestrictionScope: req.body?.applyTempRestrictionScope,
+      durationMinutes: req.body?.durationMinutes ?? null,
+      admin: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
+    });
+    saveStateToDisk();
+    res.json({ success: true, wallet });
+  } catch (err) {
+    if (err instanceof AdminWalletError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    res.status(500).json({ error: 'Unable to escalate player risk review.' });
+  }
+});
+
+app.get('/api/admin/wallet/fraud-players/:userId/history', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const history = adminWalletService.getPlayerFraudHistory(req.params.userId);
+    res.json({ history });
+  } catch (err) {
+    if (err instanceof AdminWalletError) return res.status(err.statusCode).json({ error: err.message });
+    res.status(500).json({ error: 'Unable to load player fraud history.' });
+  }
+});
+
+// =========================================================================
+// PHASE 5: PLAYER & ADMIN FINANCIAL NOTIFICATIONS ENDPOINTS
+// =========================================================================
+
+app.get('/api/notifications', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required to view notifications.' });
+  }
+  const unreadOnly = req.query.unreadOnly === 'true' || req.query.unreadOnly === '1';
+  const category = typeof req.query.category === 'string' ? req.query.category : 'ALL';
+  const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 80;
+  const offset = typeof req.query.offset === 'string' ? Number(req.query.offset) : 0;
+  const payload = listPlayerNotifications(user.id, { unreadOnly, category, limit, offset });
+  res.json(payload);
+});
+
+app.post('/api/notifications/read-all', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const result = markAllPlayerNotificationsRead(user.id);
+  res.json({ success: true, ...result });
+});
+
+app.post('/api/notifications/:id/read', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const result = markPlayerNotificationRead(user.id, req.params.id);
+  if (!result.found) {
+    return res.status(404).json({ error: 'Notification not found for your account.' });
+  }
+  res.json({ success: true, ...result });
+});
+
+app.get('/api/admin/notifications', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const unreadOnly = req.query.unreadOnly === 'true' || req.query.unreadOnly === '1';
+  const category = typeof req.query.category === 'string' ? req.query.category : 'ALL';
+  const severity = typeof req.query.severity === 'string' ? req.query.severity : 'ALL';
+  const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
+  const offset = typeof req.query.offset === 'string' ? Number(req.query.offset) : 0;
+  const payload = listAdminNotifications({ unreadOnly, category, severity, search, limit, offset });
+  res.json(payload);
+});
+
+app.post('/api/admin/notifications/read-all', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const result = markAllAdminNotificationsRead(auth.caller!.id);
+  res.json({ success: true, ...result });
+});
+
+app.post('/api/admin/notifications/:id/read', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  const result = markAdminNotificationRead(auth.caller!.id, req.params.id);
+  if (!result.found) {
+    return res.status(404).json({ error: 'Admin alert notification not found.' });
+  }
+  res.json({ success: true, ...result });
+});
+
+// =========================================================================
+// PHASE 7: ADMIN DATABASE HEALTH & BACKUP ENDPOINTS
+// =========================================================================
+
+app.get('/api/admin/system/db-health', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const metadata = getDatabaseMetadata();
+    const integrity = verifyDatabaseIntegrity(sqliteDb);
+    const backups = listDatabaseBackups(resolveDatabasePath());
+    const reconciliation = adminWalletService.runFinancialReconciliation(false);
+    res.json({
+      metadata,
+      integrity,
+      backups,
+      reconciliationSummary: {
+        overallStatus: reconciliation.overallStatus,
+        totalDiscrepancies: reconciliation.totalDiscrepancies,
+        criticalCount: reconciliation.criticalCount,
+        checkedAt: reconciliation.generatedAt,
+      },
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to inspect database health.' });
+  }
+});
+
+app.post('/api/admin/system/backup', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const rawReason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim().length > 0
+        ? req.body.reason.trim().slice(0, 48)
+        : 'manual_admin';
+    const result = createDatabaseBackup(sqliteDb, resolveDatabasePath(), rawReason);
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      'admin',
+      'SYSTEM_BACKUP_CREATED',
+      'settings',
+      'database',
+      `Created database backup (${rawReason})`,
+      'info'
+    );
+    const backups = listDatabaseBackups(resolveDatabasePath());
+    res.json({
+      success: true,
+      sqliteBackupPath: result.sqliteBackupPath,
+      legacyBackupPath: result.legacyBackupPath,
+      backups,
+    });
+  } catch {
+    res.status(500).json({ error: 'Unable to create database backup.' });
+  }
+});
+
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 // --- Vite Integration & Static Hosting ---
@@ -4640,11 +9565,81 @@ async function startServer() {
     // Development mode OR production fallback if dist was not generated during deployment
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // HMR is disabled in the hosted preview; serve a WebSocket-free @vite/client module
+    // that preserves CSS injection and Vite helper exports without opening a WS connection.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.type('application/javascript');
+      res.send(`
+const sheetsMap = new Map();
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return \`\${pathname}?\${queryToInject}\${search ? '&' + search.slice(1) : ''}\${hash || ''}\`;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   }
+
+  app.use((err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {
+    if (
+      err instanceof SyntaxError &&
+      typeof (err as { status?: number }).status === 'number' &&
+      (err as { status?: number }).status === 400 &&
+      'body' in (err as object)
+    ) {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    console.error('[Bingo Server] Unhandled request error:', err);
+    if (res.headersSent) return;
+    res.status(500).json({ error: 'Internal server error.' });
+  });
 
   server.listen(PORT, HOST, () => {
     console.log(`[Bingo Server] Running on http://${HOST}:${PORT} (${isProd ? (hasDist ? 'production:static' : 'production:vite-fallback') : 'development'})`);

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { ShieldAlert, ShieldCheck, ChevronDown, ChevronUp, Eye } from 'lucide-react';
 import { BlockedCard } from '../types/bingo';
+import { Badge, Button, Card } from './ui';
 
 interface BlockedCardsSectionProps {
   blockedCards: BlockedCard[];
@@ -15,42 +16,40 @@ export const BlockedCardsSection: React.FC<BlockedCardsSectionProps> = ({
   const count = blockedCards.length;
 
   return (
-    <div className="bg-white rounded-2xl shadow-xs border border-rose-100 p-3 space-y-2.5 transition-all">
+    <Card padding="sm" className="space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+          <div className="w-7 h-7 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[#DC2626] flex items-center justify-center shrink-0">
             <ShieldAlert className="w-4 h-4" />
           </div>
-          <div>
-            <h3 className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-              <span>Blocked Cards</span>
-              <span className="font-mono text-[10px] font-bold bg-rose-100 text-rose-800 px-2 py-0.2 rounded-full">
-                {count} {count === 1 ? 'Card' : 'Cards'}
-              </span>
-            </h3>
-          </div>
+          <h3 className="text-xs font-display font-bold text-[#0F172A] flex items-center gap-1.5">
+            <span>Blocked Cards</span>
+            <Badge variant="danger" size="sm">
+              {count} {count === 1 ? 'Card' : 'Cards'}
+            </Badge>
+          </h3>
         </div>
 
         {count > 0 && (
-          <button
-            type="button"
+          <Button
+            variant="outline"
+            size="xs"
             onClick={() => setIsExpanded(!isExpanded)}
-            className="flex items-center gap-1 text-[11px] font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+            rightIcon={isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           >
-            <span>{isExpanded ? 'Hide' : 'Show All'}</span>
-            {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
+            {isExpanded ? 'Hide' : 'Show All'}
+          </Button>
         )}
       </div>
 
       {count === 0 ? (
-        <div className="py-2.5 text-center text-xs text-slate-400 bg-slate-50/60 rounded-xl border border-dashed border-slate-200 flex items-center justify-center gap-1.5">
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+        <div className="py-3 text-center text-xs text-[#64748B] bg-[#F8FAFC] rounded-xl border border-dashed border-[#CBD5E1] flex items-center justify-center gap-1.5">
+          <ShieldCheck className="w-3.5 h-3.5 text-[#16A34A]" />
           <span>No blocked cards in this championship game.</span>
         </div>
       ) : isExpanded ? (
-        <div className="pt-1.5 border-t border-rose-50 animate-in fade-in duration-200 space-y-2">
-          <p className="text-[11px] text-slate-500">
+        <div className="pt-2 border-t border-[#E2E8F0] space-y-2">
+          <p className="text-[11px] text-[#475569]">
             Click any blocked card ID to inspect its 5x5 matrix:
           </p>
           <div className="flex flex-wrap gap-1.5">
@@ -59,16 +58,16 @@ export const BlockedCardsSection: React.FC<BlockedCardsSectionProps> = ({
                 key={b.cardId}
                 type="button"
                 onClick={() => onSelectCardId?.(b.cardId)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-mono font-bold text-rose-800 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors shadow-2xs cursor-pointer group"
+                className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono tabular-nums font-bold text-[#991B1B] bg-[#FEF2F2] hover:bg-[#FEE2E2] border border-[#FECACA] transition-colors cursor-pointer"
                 title="Inspect blocked 5x5 card"
               >
                 <span>{b.cardId}</span>
-                <Eye className="w-3 h-3 text-rose-500 group-hover:text-rose-700" />
+                <Eye className="w-3.5 h-3.5 text-[#DC2626]" />
               </button>
             ))}
           </div>
         </div>
       ) : null}
-    </div>
+    </Card>
   );
 };

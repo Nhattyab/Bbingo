@@ -1,16 +1,45 @@
 import React, { useEffect } from 'react';
-import { X, Trophy, Sparkles, Award } from 'lucide-react';
-import { Winner } from '../types/bingo';
+import { Trophy, Wallet, Calendar, Hash, CheckCircle2, ArrowRight } from 'lucide-react';
+import type { PrizeCreditedNotification, Winner } from '../types/bingo';
 import confetti from 'canvas-confetti';
+import { getDisplayCardNumber } from '../utils/bingoRules';
+import { useLanguage } from '../context/LanguageContext';
+import { Badge, Button, Dialog, DialogBody } from './ui';
 
 interface ClaimCelebrationModalProps {
-  winner: Winner | null;
+  prizeNotification?: PrizeCreditedNotification | null;
+  winner?: Winner | null;
+  remainingCount?: number;
   onClose: () => void;
+  onViewWallet?: () => void;
 }
 
-export const ClaimCelebrationModal: React.FC<ClaimCelebrationModalProps> = ({ winner, onClose }) => {
+export const ClaimCelebrationModal: React.FC<ClaimCelebrationModalProps> = ({
+  prizeNotification,
+  winner,
+  remainingCount = 0,
+  onClose,
+  onViewWallet,
+}) => {
+  const { language } = useLanguage();
+
+  const resolvedNotification: PrizeCreditedNotification | null =
+    prizeNotification ??
+    (winner
+      ? {
+          displayName: winner.displayName,
+          winningPattern: winner.winningPattern,
+          prizeAmount: winner.prizeAmount,
+          currency: 'ETB',
+          gameCode: winner.gameCode || winner.gameId,
+          cardId: winner.cardId,
+          creditedAt: winner.walletCreditedAt || winner.confirmedAt || Date.now(),
+          walletTransactionId: winner.walletTransactionId || winner.id,
+        }
+      : null);
+
   useEffect(() => {
-    if (winner) {
+    if (resolvedNotification) {
       try {
         confetti({
           particleCount: 80,
@@ -21,47 +50,109 @@ export const ClaimCelebrationModal: React.FC<ClaimCelebrationModalProps> = ({ wi
         // Ignore
       }
     }
-  }, [winner]);
+  }, [resolvedNotification?.walletTransactionId]);
 
-  if (!winner) return null;
+  if (!resolvedNotification) return null;
+  const activeNotification = resolvedNotification;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="fixed inset-0" onClick={onClose} />
-
-      <div className="relative w-full max-w-sm bg-white rounded-3xl shadow-2xl border-2 border-amber-300 overflow-hidden z-10 text-center p-6 space-y-4 animate-in zoom-in-95 duration-200">
-        <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-amber-400 to-amber-500 text-slate-950 flex items-center justify-center mx-auto shadow-md">
-          <Trophy className="w-9 h-9 fill-current" />
+    <Dialog
+      isOpen={Boolean(activeNotification)}
+      onClose={onClose}
+      size="sm"
+      title={language === 'am' ? 'የቢንጎ ሽልማት ገቢ ሆኗል!' : 'Bingo Prize Credited'}
+      subtitle={
+        language === 'am'
+          ? `እንኳን ደስ አለዎት፣ ${activeNotification.displayName}!`
+          : `Congratulations, ${activeNotification.displayName}!`
+      }
+      headerIcon={<Trophy className="w-5 h-5" />}
+    >
+      <DialogBody className="text-center space-y-4">
+        <div className="w-14 h-14 rounded-xl bg-[#172554] text-[#14B8A6] flex items-center justify-center mx-auto shadow-[var(--shadow-sm)]">
+          <Trophy className="w-7 h-7 fill-current" />
         </div>
 
-        <div>
-          <span className="text-xs font-black uppercase tracking-wider text-amber-600 block">
-            Official Winner Verified!
+        <div className="space-y-1">
+          <Badge variant="success" size="md" icon={<CheckCircle2 className="w-3.5 h-3.5" />}>
+            {language === 'am' ? 'ሽልማቱ ወደ ዋሌትዎ ገቢ ሆኗል' : 'Prize Credited to Wallet'}
+          </Badge>
+        </div>
+
+        <div className="p-4 bg-[#eff6ff] rounded-xl border border-[#bfdbfe] space-y-2.5">
+          <span className="text-xs font-display font-semibold text-[#172554] block">
+            {activeNotification.winningPattern}
           </span>
-          <h3 className="text-xl font-black text-slate-900 mt-1">
-            BINGO CONFIRMED!
-          </h3>
-          <p className="text-xs text-slate-500 mt-1 font-medium">
-            Congratulations, <span className="font-bold text-slate-900">{winner.displayName}</span>!
-          </p>
-        </div>
-
-        <div className="p-4 bg-amber-50 rounded-2xl border border-amber-200 space-y-1">
-          <span className="text-[11px] text-amber-800 font-semibold block">{winner.winningPattern}</span>
-          <span className="font-mono text-2xl font-black text-amber-600 block">
-            +${winner.prizeAmount.toFixed(2)}
+          <span className="font-mono text-2xl font-extrabold text-[#16A34A] block tabular-nums">
+            +{activeNotification.prizeAmount.toFixed(2)} {activeNotification.currency}
           </span>
-          <span className="text-[10px] text-slate-400 font-mono block">Card: {winner.cardId}</span>
+
+          <div className="pt-2.5 border-t border-[#bfdbfe] text-left space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#475569] font-medium">
+                {language === 'am' ? 'የጨዋታ ኮድ' : 'Game Code'}
+              </span>
+              <span className="font-mono font-bold text-[#0F172A]">{activeNotification.gameCode}</span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#475569] font-medium">
+                {language === 'am' ? 'አሸናፊ ካርድ' : 'Winning Card'}
+              </span>
+              <span className="font-mono font-bold text-[#7C3AED]">
+                #{getDisplayCardNumber(activeNotification.cardId)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#475569] font-medium inline-flex items-center gap-1">
+                <Calendar className="w-3 h-3 text-[#64748B]" />
+                <span>{language === 'am' ? 'የገቢ ቀን' : 'Credit Date'}</span>
+              </span>
+              <span className="font-mono tabular-nums text-[#0F172A]">
+                {new Date(activeNotification.creditedAt).toLocaleString()}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#475569] font-medium inline-flex items-center gap-1">
+                <Hash className="w-3 h-3 text-[#64748B]" />
+                <span>{language === 'am' ? 'የግብይት መለያ' : 'Tx Reference'}</span>
+              </span>
+              <span
+                className="font-mono text-[10px] font-semibold text-[#0F172A] truncate max-w-[160px]"
+                title={activeNotification.walletTransactionId}
+              >
+                {activeNotification.walletTransactionId}
+              </span>
+            </div>
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="w-full py-2.5 px-4 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-white font-bold text-xs rounded-xl shadow-md transition cursor-pointer"
-        >
-          Awesome, Continue Playing!
-        </button>
-      </div>
-    </div>
+        <div className="space-y-2 pt-1">
+          {onViewWallet && (
+            <Button
+              variant="success"
+              size="md"
+              fullWidth
+              onClick={() => {
+                onClose();
+                onViewWallet();
+              }}
+              leftIcon={<Wallet className="w-4 h-4" />}
+              rightIcon={<ArrowRight className="w-4 h-4" />}
+            >
+              {language === 'am' ? 'የዋሌት መዝገብ ይመልከቱ' : 'View Wallet Ledger'}
+            </Button>
+          )}
+          <Button variant="primary" size="md" fullWidth onClick={onClose}>
+            {remainingCount > 0
+              ? language === 'am'
+                ? `ቀጣይ ሽልማት (${remainingCount} ቀሪ)`
+                : `Next Credited Prize (${remainingCount} more)`
+              : language === 'am'
+              ? 'ጨዋታውን ይቀጥሉ'
+              : 'Continue Playing'}
+          </Button>
+        </div>
+      </DialogBody>
+    </Dialog>
   );
 };

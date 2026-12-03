@@ -1,8 +1,9 @@
 import React from 'react';
-import { X, ShieldAlert, Star, Info } from 'lucide-react';
+import { ShieldAlert, Star, Info } from 'lucide-react';
 import { BingoCard, BingoBall } from '../types/bingo';
 import { COLUMN_COLORS, getDisplayCardNumber } from '../utils/bingoRules';
 import { useLanguage } from '../context/LanguageContext';
+import { Badge, Button, Dialog, DialogBody } from './ui';
 
 interface CardInspectModalProps {
   card: BingoCard | null;
@@ -22,128 +23,120 @@ export const CardInspectModal: React.FC<CardInspectModalProps> = ({
   const calledSet = new Set(calledNumbers.map((b) => b.number));
   const columns = ['B', 'I', 'N', 'G', 'O'] as const;
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="fixed inset-0" onClick={onClose} />
+  let markedCount = 0;
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 5; c++) {
+      const isCenter = r === 2 && c === 2;
+      if (card.marked?.[r]?.[c] || isCenter) markedCount++;
+    }
+  }
 
-      <div className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden z-10 animate-in zoom-in-95 duration-200">
-        {/* Header */}
-        <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center font-bold">
-              <ShieldAlert className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="font-bold text-sm">
-                {language === 'am' ? 'የካርድ ምርመራ: ' : 'Card Inspector: '}#{getDisplayCardNumber(card.id)}
-              </h3>
-              <p className="text-[11px] text-slate-400">
-                {language === 'am' ? 'የካርድ ዝርዝር እና የ 5x5 ማትሪክስ' : 'Card details & 5x5 matrix'}
-              </p>
-            </div>
+  return (
+    <Dialog
+      isOpen={Boolean(card)}
+      onClose={onClose}
+      size="md"
+      title={`${language === 'am' ? 'የካርድ ምርመራ' : 'Card Inspector'}: #${getDisplayCardNumber(card.id)}`}
+      subtitle={language === 'am' ? 'የካርድ ዝርዝር እና የ 5x5 ማትሪክስ' : 'Card details & 5x5 matrix'}
+      headerIcon={<ShieldAlert className="w-5 h-5" />}
+      footer={
+        <Button variant="neutral" size="sm" onClick={onClose}>
+          {t.close}
+        </Button>
+      }
+    >
+      <DialogBody className="space-y-3.5">
+        {/* Status summary */}
+        <div className="p-3 bg-[#F8FAFC] rounded-xl border border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div>
+            <span className="text-[#64748B] block text-[10px] font-medium">
+              {language === 'am' ? 'የባለቤት መለያ' : 'Owner ID'}
+            </span>
+            <span className="font-mono font-semibold text-[#0F172A]">{card.userId}</span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+
+          <div className="flex items-center gap-2">
+            <Badge variant="neutral" size="sm">
+              {markedCount}/25 {t.sortByMarked}
+            </Badge>
+            {card.isBlocked ? (
+              <Badge variant="danger" size="sm">
+                {t.cardBlocked}
+              </Badge>
+            ) : card.isRegistered ? (
+              <Badge variant="success" size="sm">
+                {t.cardRegistered}
+              </Badge>
+            ) : (
+              <Badge variant="warning" size="sm">
+                {t.cardUnregistered}
+              </Badge>
+            )}
+          </div>
         </div>
 
-        {/* Content */}
-        <div className="p-4 sm:p-5 space-y-3.5">
-          {/* Status info */}
-          <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between text-xs">
-            <div>
-              <span className="text-slate-400 block text-[10px]">
-                {language === 'am' ? 'የባለቤት መለያ' : 'Owner ID'}
-              </span>
-              <span className="font-mono font-semibold text-slate-800">{card.userId}</span>
-            </div>
-            <div className="text-right">
-              <span className="text-slate-400 block text-[10px]">
-                {language === 'am' ? 'ሁኔታ' : 'Status'}
-              </span>
-              {card.isBlocked ? (
-                <span className="font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                  {language === 'am' ? 'የታገደ' : 'Card is blocked.'}
-                </span>
-              ) : card.isRegistered ? (
-                <span className="font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                  {language === 'am' ? 'የተመዘገበ' : 'Registered'}
-                </span>
-              ) : (
-                <span className="font-medium text-slate-500">
-                  {language === 'am' ? 'ያልተመዘገበ' : 'Unregistered'}
-                </span>
-              )}
-            </div>
+        {/* 5x5 Matrix */}
+        <div className="bg-[#172554] p-3 rounded-xl border border-[#1e3a8a]">
+          <div className="grid grid-cols-5 gap-1.5 mb-1.5 text-center">
+            {columns.map((col) => (
+              <div
+                key={col}
+                className={`py-1 rounded-md font-display font-bold text-white ${COLUMN_COLORS[col].bg} text-xs`}
+              >
+                {col}
+              </div>
+            ))}
           </div>
 
-          {/* 5x5 Matrix */}
-          <div className="bg-slate-900 p-3 rounded-2xl border border-slate-800">
-            <div className="grid grid-cols-5 gap-1.5 mb-1.5 text-center">
-              {columns.map((col) => (
-                <div
-                  key={col}
-                  className={`py-1 rounded font-black text-white ${COLUMN_COLORS[col].bg} text-xs shadow-2xs`}
-                >
-                  {col}
-                </div>
-              ))}
-            </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {card.matrix.map((row, r) =>
+              row.map((val, c) => {
+                const isCenter = (r === 2 && c === 2) || val === 'FREE';
+                const isMarked = card.marked?.[r]?.[c] ?? isCenter;
+                const isCalled = typeof val === 'number' && calledSet.has(val);
 
-            <div className="grid grid-cols-5 gap-1.5">
-              {card.matrix.map((row, r) =>
-                row.map((val, c) => {
-                  const isCenter = (r === 2 && c === 2) || val === 'FREE';
-                  const isMarked = card.marked?.[r]?.[c] ?? isCenter;
-                  const isCalled = typeof val === 'number' && calledSet.has(val);
-
-                  if (isCenter) {
-                    return (
-                      <div
-                        key={`${r}-${c}`}
-                        className="aspect-square rounded-lg flex flex-col items-center justify-center font-black bg-gradient-to-tr from-amber-400 to-amber-500 text-slate-950 ring-2 ring-amber-300 shadow-xs"
-                      >
-                        <Star className="w-3 h-3 fill-current" />
-                        <span className="text-[8px] font-black leading-none">
-                          {language === 'am' ? 'ነጻ' : 'FREE'}
-                        </span>
-                      </div>
-                    );
-                  }
-
+                if (isCenter) {
                   return (
                     <div
                       key={`${r}-${c}`}
-                      className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-bold transition-all select-none ${
-                        isMarked
-                          ? 'bg-blue-600 text-white font-black shadow-xs ring-1 ring-blue-400'
-                          : isCalled
-                          ? 'bg-slate-800 text-slate-300 font-semibold border border-slate-700'
-                          : 'bg-slate-800/60 text-slate-400'
-                      }`}
+                      className="aspect-square rounded-lg flex flex-col items-center justify-center font-display font-bold bg-[#7C3AED] text-white ring-1 ring-[#ddd6fe]"
                     >
-                      <span>{val}</span>
+                      <Star className="w-3.5 h-3.5 fill-current" />
+                      <span className="text-[8px] font-bold leading-none mt-0.5">
+                        {t.freeSpace}
+                      </span>
                     </div>
                   );
-                })
-              )}
-            </div>
-          </div>
+                }
 
-          <div className="text-center text-[11px] text-slate-500 font-medium flex items-center justify-center gap-1">
-            <Info className="w-3.5 h-3.5 text-slate-400" />
-            <span>
-              {language === 'am'
-                ? 'ሰማያዊ ሴሎች በዚህ ካርድ ላይ የተመረጡትን ያሳያሉ'
-                : 'Blue cells indicate marked squares on this card'}
-            </span>
+                return (
+                  <div
+                    key={`${r}-${c}`}
+                    className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-mono tabular-nums font-bold select-none ${
+                      isMarked
+                        ? 'bg-[#14B8A6] text-white font-black ring-1 ring-[#99f6e4]'
+                        : isCalled
+                        ? 'bg-[#1e3a8a] text-white border border-[#3b82f6]/40'
+                        : 'bg-[#0f172a]/55 text-slate-300/75'
+                    }`}
+                  >
+                    <span>{val}</span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
-      </div>
-    </div>
+
+        <div className="text-center text-[11px] text-[#475569] font-medium flex items-center justify-center gap-1.5">
+          <Info className="w-3.5 h-3.5 text-[#14B8A6] shrink-0" />
+          <span>
+            {language === 'am'
+              ? 'ቱርኩይዝ ሴሎች በዚህ ካርድ ላይ የተመረጡትን ያሳያሉ'
+              : 'Turquoise cells indicate marked squares on this card'}
+          </span>
+        </div>
+      </DialogBody>
+    </Dialog>
   );
 };

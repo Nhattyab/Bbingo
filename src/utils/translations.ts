@@ -19,6 +19,7 @@ export interface Translations {
 
   // Navigation Drawer
   homeGame: string;
+  wallets: string;
   gameRules: string;
   gameHistory: string;
   profile: string;
@@ -142,6 +143,52 @@ export interface Translations {
   clearMarks: string;
   clearMarksDesc: string;
   myBingoCards: string;
+
+  // Wallets & Deposit Verification Portal
+  walletTitle: string;
+  walletSubtitle: string;
+  depositTab: string;
+  withdrawTab: string;
+  paymentMethod: string;
+  referenceNumberLabel: string;
+  verifyButton: string;
+  verifyingButton: string;
+  checkStatusButton: string;
+  transactionStatusLabel: string;
+  senderNameLabel: string;
+  senderWalletLabel: string;
+  senderAccountLabel: string;
+  receiverNameLabel: string;
+  receiverWalletLabel: string;
+  receiverAccountLabel: string;
+  transactionDateLabel: string;
+  transactionAmountLabel: string;
+  transactionRefLabel: string;
+  availableBalance: string;
+  backToGame: string;
+  currentBalance: string;
+  depositViaTelebirr: string;
+  depositHistory: string;
+  walletLedger: string;
+  telebirrInstructions: string;
+  receivingNumber: string;
+  receivingAccountName: string;
+  depositAmountEtb: string;
+  transactionNumber: string;
+  paymentSmsOptional: string;
+  submitVerification: string;
+  depositAmountLabel: string;
+  depositAmountPlaceholder: string;
+  assignedReceivingNumbersLabel: string;
+  noAssignedReceivingNumbers: string;
+  copyAccount: string;
+  copiedAccount: string;
+  validTransactionMakeDeposit: string;
+  depositValidationTitle: string;
+  loadingPaymentMethods: string;
+  noPaymentMethodsAvailable: string;
+  noPaymentMethodsAvailableDesc: string;
+  receivingAccountUnconfirmed: string;
 }
 
 export const TRANSLATIONS: Record<Language, Translations> = {
@@ -164,6 +211,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
 
     // Navigation Drawer
     homeGame: 'Home / Game',
+    wallets: 'Wallets',
     gameRules: 'Game Rules',
     gameHistory: 'Game History',
     profile: 'Profile',
@@ -212,7 +260,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     ruleDescriptionPrefix: 'Winning Pattern:',
 
     // Master Board
-    masterBoardTitle: 'Official 75-Ball Master Board',
+    masterBoardTitle: 'Ball Master Board',
     calledCount: 'Called',
     latestCall: 'Latest Call',
 
@@ -287,6 +335,52 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     clearMarks: 'Clear Card Marks',
     clearMarksDesc: 'Reset daubed cells on all your active cards',
     myBingoCards: 'My Bingo Cards',
+
+    // Wallets & Deposit Verification Portal
+    walletTitle: 'Wallets',
+    walletSubtitle: 'Deposit, withdraw via Telebirr & CBE, and view your wallet ledger',
+    depositTab: 'Deposit',
+    withdrawTab: 'Withdraw',
+    paymentMethod: 'Select Payment Method',
+    referenceNumberLabel: 'Transaction / Reference Number',
+    verifyButton: 'Verify',
+    verifyingButton: 'Verifying...',
+    checkStatusButton: 'Check Status',
+    transactionStatusLabel: 'Transaction Status',
+    senderNameLabel: 'Sender Name',
+    senderWalletLabel: 'Sender Wallet Number',
+    senderAccountLabel: 'Sender Account Number',
+    receiverNameLabel: 'Receiver Name',
+    receiverWalletLabel: 'Receiver Wallet Number',
+    receiverAccountLabel: 'Receiver Account Number',
+    transactionDateLabel: 'Transaction Date & Time',
+    transactionAmountLabel: 'Transaction Amount',
+    transactionRefLabel: 'Transaction / Reference Number',
+    availableBalance: 'Account Balance',
+    backToGame: 'Back to Game',
+    currentBalance: 'Current Balance',
+    depositViaTelebirr: 'Telebirr Deposit',
+    depositHistory: 'Deposit History',
+    walletLedger: 'Wallet Ledger',
+    telebirrInstructions: 'Transfer ETB via Telebirr and enter your transaction ID below.',
+    receivingNumber: 'Receiving Number',
+    receivingAccountName: 'Account Name',
+    depositAmountEtb: 'Deposit Amount (ETB)',
+    transactionNumber: 'Transaction Number',
+    paymentSmsOptional: 'Payment SMS (Optional)',
+    submitVerification: 'Submit for Verification',
+    depositAmountLabel: 'Deposit Amount (ETB)',
+    depositAmountPlaceholder: 'Enter amount e.g. 500',
+    assignedReceivingNumbersLabel: 'Assigned Receiving Numbers',
+    noAssignedReceivingNumbers: 'No receiving number assigned by the administrator for this method yet.',
+    copyAccount: 'Copy',
+    copiedAccount: 'Copied',
+    validTransactionMakeDeposit: 'Valid transaction — make deposit',
+    depositValidationTitle: 'Deposit Validation',
+    loadingPaymentMethods: 'Loading available payment methods...',
+    noPaymentMethodsAvailable: 'No deposit payment methods are currently available',
+    noPaymentMethodsAvailableDesc: 'Please ask an administrator to enable and configure Telebirr or CBE receiving accounts in Payment Settings.',
+    receivingAccountUnconfirmed: 'Receiving account could not be confirmed',
   },
   am: {
     // Brand & Header
@@ -307,6 +401,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
 
     // Navigation Drawer
     homeGame: 'መነሻ / ጨዋታ',
+    wallets: 'ዋሌት (Wallets)',
     gameRules: 'የጨዋታ ደንቦች',
     gameHistory: 'የጨዋታ ታሪክ',
     profile: 'መገለጫ',
@@ -355,7 +450,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     ruleDescriptionPrefix: 'የአሸናፊነት ቅደም ተከተል:',
 
     // Master Board
-    masterBoardTitle: 'ይፋዊ የ75 ኳስ ማስተር ቦርድ',
+    masterBoardTitle: 'የኳስ ማስተር ቦርድ',
     calledCount: 'የተጠሩ',
     latestCall: 'የመጨረሻ ቁጥር',
 
@@ -430,6 +525,52 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     clearMarks: 'የካርድ ምልክቶችን አጽዳ',
     clearMarksDesc: 'በካርዶችዎ ላይ የተሞሉ ምልክቶችን እንደገና ይጀምሩ',
     myBingoCards: 'የእኔ የቢንጎ ካርዶች',
+
+    // Wallets & Deposit Verification Portal
+    walletTitle: 'ዋሌት',
+    walletSubtitle: 'በVerify.ET ገቢ ያድርጉ፣ በቴሌብር/CBE ገንዘብ ያውጡ እና የዋሌት ታሪክዎን ይመልከቱ',
+    depositTab: 'ገንዘብ ማስገቢያ (Deposit)',
+    withdrawTab: 'ገንዘብ ማውጫ (Withdraw)',
+    paymentMethod: 'የመክፈያ ዘዴ ይምረጡ',
+    referenceNumberLabel: 'የግብይት / የማጣቀሻ ቁጥር',
+    verifyButton: 'አረጋግጥ (Verify)',
+    verifyingButton: 'በማረጋገጥ ላይ...',
+    checkStatusButton: 'ሁኔታውን አረጋግጥ',
+    transactionStatusLabel: 'የግብይት ሁኔታ',
+    senderNameLabel: 'የላኪ ስም',
+    senderWalletLabel: 'የላኪ ዋሌት ቁጥር',
+    senderAccountLabel: 'የላኪ ሂሳብ ቁጥር',
+    receiverNameLabel: 'የተቀባይ ስም',
+    receiverWalletLabel: 'የተቀባይ ዋሌት ቁጥር',
+    receiverAccountLabel: 'የተቀባይ ሂሳብ ቁጥር',
+    transactionDateLabel: 'የግብይት ቀን እና ሰዓት',
+    transactionAmountLabel: 'የግብይት መጠን',
+    transactionRefLabel: 'የግብይት / የማጣቀሻ ቁጥር',
+    availableBalance: 'ቀሪ ሂሳብ',
+    backToGame: 'ወደ ጨዋታ ተመለስ',
+    currentBalance: 'ቀሪ ሂሳብ',
+    depositViaTelebirr: 'በቴሌብር አስገባ',
+    depositHistory: 'የተቀማጭ ታሪክ',
+    walletLedger: 'የዋሌት መዝገብ',
+    telebirrInstructions: 'በቴሌብር ገንዘብ ያስተላልፉ እና የግብይት መለያ ቁጥሩን ከታች ያስገቡ።',
+    receivingNumber: 'የተቀባይ ቁጥር',
+    receivingAccountName: 'የሂሳብ ስም',
+    depositAmountEtb: 'የገንዘብ መጠን (ETB)',
+    transactionNumber: 'የግብይት ቁጥር',
+    paymentSmsOptional: 'የክፍያ ኤስኤምኤስ (አማራጭ)',
+    submitVerification: 'ለማረጋገጫ ላክ',
+    depositAmountLabel: 'የሚያስገቡት መጠን (ETB)',
+    depositAmountPlaceholder: 'መጠን ያስገቡ ለምሳሌ 500',
+    assignedReceivingNumbersLabel: 'የተመደቡ የተቀባይ ቁጥሮች',
+    noAssignedReceivingNumbers: 'ለዚህ የመክፈያ ዘዴ በአስተዳዳሪ የተመደበ የተቀባይ ቁጥር የለም።',
+    copyAccount: 'ቅዳ',
+    copiedAccount: 'ተቀድቷል',
+    validTransactionMakeDeposit: 'ትክክለኛ ግብይት — ገቢ ማድረግ ይችላሉ',
+    depositValidationTitle: 'የተቀማጭ ማረጋገጫ',
+    loadingPaymentMethods: 'የሚገኙ የመክፈያ ዘዴዎችን በመጫን ላይ...',
+    noPaymentMethodsAvailable: 'በአሁኑ ጊዜ ምንም የገንዘብ ማስገቢያ ዘዴዎች የሉም',
+    noPaymentMethodsAvailableDesc: 'አስተዳዳሪው በPayment Settings ውስጥ የቴሌብር ወይም የንግድ ባንክ የተቀባይ ሂሳቦችን እንዲያነቃ እና እንዲያዘጋጅ ይጠይቁ።',
+    receivingAccountUnconfirmed: 'የተቀባዩ ሂሳብ ማረጋገጥ አልተቻለም',
   },
 };
 

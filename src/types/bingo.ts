@@ -71,9 +71,28 @@ export interface BlockedCard {
   blockedBy: string;
 }
 
+export type WinnerWalletCreditStatus =
+  | 'CREDITED'
+  | 'PENDING_FINALIZATION'
+  | 'FAILED'
+  | 'SKIPPED_ZERO_PRIZE'
+  | 'HISTORICAL_UNMIGRATED';
+
+export interface PrizeCreditedNotification {
+  displayName: string;
+  winningPattern: string;
+  prizeAmount: number;
+  currency: string;
+  gameCode: string;
+  cardId: string;
+  creditedAt: number;
+  walletTransactionId: string;
+}
+
 export interface Winner {
   id: string;
   gameId: string;
+  gameCode?: string;
   claimId: string;
   cardId: string;
   userId: string;
@@ -85,6 +104,11 @@ export interface Winner {
   cardMatrix?: (number | 'FREE')[][]; // For full card transparency
   calledNumbersAtWin?: number[]; // Numbers called when won
   winningCoordinates?: [number, number][]; // Cells in winning pattern
+  allocationId?: string;
+  walletCreditStatus?: WinnerWalletCreditStatus;
+  walletCreditError?: string;
+  walletCreditedAt?: number;
+  walletTransactionId?: string;
 }
 
 export interface BingoClaim {
@@ -152,6 +176,16 @@ export interface GameSession {
   claimWindowActive?: boolean;
   completionDeadline?: number; // Exact 20-second Game Completed end timestamp
   isServiceSuspended?: boolean; // Global admin Stop/Start Bingo service state
+  prizeDistributionStatus?: string;
+  prizeDistributionSummary?: {
+    totalWinners: number;
+    creditedCount: number;
+    failedCount: number;
+    pendingCount: number;
+    totalDistributedAmount: number;
+    totalCreditedETB?: number;
+    creditedAmount?: number;
+  };
 }
 
 export interface User {
@@ -159,6 +193,8 @@ export interface User {
   username: string;
   displayName: string;
   email: string;
+  phoneNumber?: string;
+  accountStatus?: 'active' | 'suspended' | 'frozen';
   role: 'player' | 'host' | 'admin';
   balance: number;
   stats: {
@@ -199,7 +235,6 @@ export interface UserPreferences {
 
 export type AdminNavigationTab =
   | 'overview'
-  | 'financial'
   | 'setup'
   | 'live-control'
   | 'users'
@@ -207,8 +242,129 @@ export type AdminNavigationTab =
   | 'claims'
   | 'winners'
   | 'history'
+  | 'wallet'
+  | 'payment-settings'
   | 'settings'
   | 'audit-logs';
+
+export type VerifyEtPaymentMethod = 'telebirr' | 'cbe';
+
+export type VerifyEtState = 'idle' | 'loading' | 'pending' | 'verified' | 'failed';
+
+export interface ReceivingAccountConfig {
+  id: string;
+  method: VerifyEtPaymentMethod;
+  accountNumber: string;
+  accountName: string;
+  isActive: boolean;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface PaymentMethodToggleConfig {
+  enabled: boolean;
+  updatedAt?: number;
+}
+
+export interface PaymentMethodSettingsMap {
+  telebirr: PaymentMethodToggleConfig;
+  cbe: PaymentMethodToggleConfig;
+}
+
+export interface AvailablePlayerPaymentMethod {
+  method: VerifyEtPaymentMethod;
+  enabled: boolean;
+  accounts: ReceivingAccountConfig[];
+}
+
+export interface VerifyEtSettlementAccountMatch {
+  matched: boolean;
+  ambiguous: boolean;
+  matchType?: string | null;
+  matchConfidence?: string | null;
+  source?: string | null;
+  reason?: string | null;
+  receiverAccount?: string | null;
+  matchedSettlementAccount?: string | null;
+}
+
+export interface VerifyEtDepositValidation {
+  hasAssignedAccounts: boolean;
+  receiverMatched: boolean;
+  ambiguous?: boolean;
+  matchedAccountId?: string | null;
+  matchedAccountNumber?: string | null;
+  matchedAccountName?: string | null;
+  expectedAmount: number | null;
+  verifiedAmount: number | null;
+  verifiedCurrency?: string | null;
+  currencyMatched?: boolean | null;
+  amountMatched: boolean | null;
+  canMakeDeposit: boolean;
+  message: string;
+  settlementAccountMatch?: VerifyEtSettlementAccountMatch | null;
+}
+
+export interface VerifyEtTransactionDetails {
+  status: string | null;
+  senderName: string | null;
+  senderAccount: string | null;
+  receiverName: string | null;
+  receiverAccount: string | null;
+  transactionDate: string | null;
+  amount: number | string | null;
+  currency: string | null;
+  referenceNumber: string | null;
+}
+
+export type VerifyEtFailureCategory =
+  | 'validation'
+  | 'not_found'
+  | 'transaction_failed'
+  | 'receiver_mismatch'
+  | 'amount_mismatch'
+  | 'duplicate'
+  | 'rate_limit'
+  | 'api_error'
+  | 'network_error';
+
+export type Phase1DepositStatus =
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'REJECTED'
+  | 'DUPLICATE'
+  | 'RECEIVER_MISMATCH'
+  | 'AMOUNT_MISMATCH'
+  | 'FAILED'
+  | 'MANUAL_REVIEW';
+
+export interface VerifyEtApiResponse {
+  success: boolean;
+  state: 'pending' | 'verified' | 'failed';
+  depositId?: string;
+  depositStatus?: Phase1DepositStatus;
+  credited?: boolean;
+  alreadyApplied?: boolean;
+  newBalanceETB?: number;
+  creditedAmountETB?: number;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+  depositLockedUntil?: number;
+  requestId?: string;
+  pollAfterMs?: number;
+  processingStatus?: string;
+  transactionStatus?: string | null;
+  failureCategory?: VerifyEtFailureCategory;
+  errorCode?: string;
+  retryable?: boolean;
+  message?: string;
+  error?: string;
+  code?: string;
+  provider?: VerifyEtPaymentMethod;
+  transaction?: VerifyEtTransactionDetails | null;
+  settlementAccountMatch?: VerifyEtSettlementAccountMatch | null;
+  depositValidation?: VerifyEtDepositValidation | null;
+}
 
 export interface AuditLogEntry {
   id: string;
@@ -242,6 +398,68 @@ export interface HistoricalGame {
   blockedCards?: BlockedCard[];
   winningBall?: BingoBall | null;
   participantCards?: BingoCard[];
+  prizeDistributionStatus?: string;
+}
+
+export interface TelebirrDeposit {
+  id: string;
+  playerId: string;
+  transactionReference: string;
+  declaredAmount: number;
+  verifiedAmount: number | null;
+  verificationStatus: 'pending' | 'verified' | 'mismatch' | 'failed' | 'rejected';
+  processingStatus: 'queued' | 'submitted_to_provider' | 'credited' | 'failed' | 'rejected';
+  failureReason?: string | null;
+  rawPaymentSms?: string | null;
+  verifyEtRequestId?: string | null;
+  providerTransactionStatus?: string | null;
+  verifiedReceiverName?: string | null;
+  verifiedReceiverAccount?: string | null;
+  verifiedPayerName?: string | null;
+  verifiedPayerAccount?: string | null;
+  createdAt: number;
+}
+
+export interface AdminTelebirrDeposit extends TelebirrDeposit {
+  playerDisplayName?: string;
+  playerUsername?: string;
+}
+
+export interface PaymentAuditEvent {
+  id: string;
+  event_type: string;
+  details: string;
+  created_at: number;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  user_id: string;
+  display_name?: string;
+  username?: string;
+  direction: 'credit' | 'debit';
+  entry_type: string;
+  amount: number;
+  currency: string;
+  balance_before: number;
+  balance_after: number;
+  note?: string;
+  reference_id?: string;
+  idempotency_key?: string;
+  created_at: number;
+}
+
+export interface WalletSummary {
+  balance: number;
+  recentDeposits: TelebirrDeposit[];
+  ledger: WalletLedgerEntry[];
+  instructions?: {
+    receivingAccount: string;
+    receivingName: string;
+    minDepositEtb: number;
+    maxDepositEtb: number;
+    verificationConfigured: boolean;
+  };
 }
 
 export interface SystemSettings {

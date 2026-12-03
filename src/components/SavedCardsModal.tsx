@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { X, Archive, RotateCcw, Sparkles } from 'lucide-react';
+import { Archive, RotateCcw } from 'lucide-react';
 import { BingoCard } from '../types/bingo';
 import { getDisplayCardNumber } from '../utils/bingoRules';
+import { authFetch } from '../utils/apiClient';
+import { useLanguage } from '../context/LanguageContext';
+import { Button, Dialog, DialogBody } from './ui';
 
 interface SavedCardsModalProps {
   isOpen: boolean;
@@ -16,14 +19,16 @@ export const SavedCardsModal: React.FC<SavedCardsModalProps> = ({
   userId,
   onCardRestored,
 }) => {
+  const { language, t } = useLanguage();
   const [cards, setCards] = useState<BingoCard[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen && userId) {
       setLoading(true);
-      fetch(`/api/game/cards/history?userId=${userId}`)
-        .then((res) => res.json())
+      authFetch('/api/game/cards/history')
+        .then((res) => (res.ok ? res.json() : []))
         .then((data) => {
           setCards(Array.isArray(data) ? data : []);
           setLoading(false);
@@ -33,11 +38,12 @@ export const SavedCardsModal: React.FC<SavedCardsModalProps> = ({
   }, [isOpen, userId]);
 
   const handleRestore = async (cardId: string) => {
+    setRestoringId(cardId);
     try {
-      const res = await fetch('/api/game/cards/restore', {
+      const res = await authFetch('/api/game/cards/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cardId, userId }),
+        body: JSON.stringify({ cardId }),
       });
       const data = await res.json();
       if (data.success && data.card) {
@@ -46,63 +52,63 @@ export const SavedCardsModal: React.FC<SavedCardsModalProps> = ({
       }
     } catch {
       // Ignore
+    } finally {
+      setRestoringId(null);
     }
   };
 
-  if (!isOpen) return null;
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="fixed inset-0" onClick={onClose} />
-
-      <div className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden z-10 max-h-[85vh] flex flex-col animate-in zoom-in-95 duration-200">
-        <div className="p-4 bg-indigo-700 text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center text-white">
-              <Archive className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="font-bold text-sm">Saved Cards Archive</h3>
-              <p className="text-[11px] text-indigo-200">Previous and archived Bingo cards</p>
-            </div>
+    <Dialog
+      isOpen={isOpen}
+      onClose={onClose}
+      size="md"
+      title={language === 'am' ? 'የተቀመጡ ካርዶች መዝገብ' : 'Saved Cards Archive'}
+      subtitle={
+        language === 'am' ? 'ቀደም ሲል የተፈጠሩ እና የተቀመጡ ካርዶች' : 'Previous and archived Bingo cards'
+      }
+      headerIcon={<Archive className="w-5 h-5" />}
+      footer={
+        <Button variant="neutral" size="sm" onClick={onClose}>
+          {t.close}
+        </Button>
+      }
+    >
+      <DialogBody className="space-y-2.5 text-xs text-[#475569]">
+        {loading ? (
+          <div className="text-center py-8 text-[#64748B]">
+            {language === 'am' ? 'የተቀመጡ ካርዶች በመጫን ላይ...' : 'Loading archived cards...'}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-5 space-y-3 overflow-y-auto flex-1 text-xs text-slate-700">
-          {loading ? (
-            <div className="text-center py-8 text-slate-400">Loading archived cards...</div>
-          ) : cards.length === 0 ? (
-            <div className="text-center py-8 text-slate-400">No saved cards in your archive.</div>
-          ) : (
-            cards.map((card) => (
-              <div
-                key={card.id}
-                className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex items-center justify-between gap-3"
-              >
-                <div>
-                  <span className="font-mono font-bold text-xs text-slate-900 block">#{getDisplayCardNumber(card.id)}</span>
-                  <span className="text-[10px] text-slate-500 font-medium">Created: {card.cardDateString}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleRestore(card.id)}
-                  className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs rounded-xl border border-indigo-200 transition-colors flex items-center gap-1 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Restore</span>
-                </button>
+        ) : cards.length === 0 ? (
+          <div className="text-center py-8 text-[#64748B]">
+            {language === 'am' ? 'በመዝገብዎ ውስጥ የተቀመጠ ካርድ የለም።' : 'No saved cards in your archive.'}
+          </div>
+        ) : (
+          cards.map((card) => (
+            <div
+              key={card.id}
+              className="p-3 bg-[#F8FAFC] rounded-xl border border-[#E2E8F0] flex items-center justify-between gap-3"
+            >
+              <div>
+                <span className="font-mono font-bold text-xs text-[#0F172A] block">
+                  #{getDisplayCardNumber(card.id)}
+                </span>
+                <span className="text-[10px] text-[#64748B] font-medium">
+                  {language === 'am' ? 'የተፈጠረው:' : 'Created:'} {card.cardDateString}
+                </span>
               </div>
-            ))
-          )}
-        </div>
-      </div>
-    </div>
+              <Button
+                variant="outline"
+                size="xs"
+                loading={restoringId === card.id}
+                onClick={() => handleRestore(card.id)}
+                leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+              >
+                {language === 'am' ? 'መልስ' : 'Restore'}
+              </Button>
+            </div>
+          ))
+        )}
+      </DialogBody>
+    </Dialog>
   );
 };

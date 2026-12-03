@@ -29,22 +29,28 @@ import { ClaimCelebrationModal } from './components/ClaimCelebrationModal';
 import { NumberDetailModal } from './components/NumberDetailModal';
 import { SplashScreen } from './components/SplashScreen';
 import { HostControlsModal } from './components/HostControlsModal';
+import { WalletsModal } from './components/WalletsModal';
+import { NotificationCenterModal } from './components/NotificationCenterModal';
 import { AdminDashboard } from './components/admin/AdminDashboard';
-import { WalletModal } from './components/wallet/WalletModal';
 import { WINNING_RULE_LABELS } from './utils/bingoRules';
 import { useLanguage } from './context/LanguageContext';
-import { Plus } from 'lucide-react';
+import type { FinancialNotification, NotificationListResponse } from './types/wallet';
+import { Bell } from 'lucide-react';
+import {
+  authFetch,
+  clearAuthSession,
+  fetchWithRetry,
+  getAuthToken,
+  isTransientNetworkError,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from './utils/apiClient';
 
 export default function App() {
   const { t, language } = useLanguage();
   const [loading, setLoading] = useState<boolean>(true);
-  const [currentUser, setCurrentUser] = useState<User | null>(() => {
-    try {
-      const saved = localStorage.getItem('bingo_user');
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return null;
-  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [game, setGame] = useState<GameSession | null>(null);
   const [cards, setCards] = useState<BingoCard[]>([]);
@@ -92,51 +98,75 @@ export default function App() {
   const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
   const [isSavedCardsOpen, setIsSavedCardsOpen] = useState<boolean>(false);
   const [isProfileOpen, setIsProfileOpen] = useState<boolean>(false);
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(() => {
-    try {
-      return !localStorage.getItem('bingo_user');
-    } catch {
-      return true;
-    }
-  });
+  const [isWalletsOpen, setIsWalletsOpen] = useState<boolean>(false);
+  const [walletInitialTab, setWalletInitialTab] = useState<'deposit' | 'withdraw' | 'history'>('deposit');
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState<boolean>(false);
+  const [notifications, setNotifications] = useState<FinancialNotification[]>([]);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
+  const [notificationsLoading, setNotificationsLoading] = useState<boolean>(false);
+  const [notificationsError, setNotificationsError] = useState<string | null>(null);
+  const [latestNotificationToast, setLatestNotificationToast] = useState<FinancialNotification | null>(null);
+  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(true);
   const [celebrationWinner, setCelebrationWinner] = useState<Winner | null>(null);
   const [selectedBallNumber, setSelectedBallNumber] = useState<number | null>(null);
-  const [isWalletOpen, setIsWalletOpen] = useState<boolean>(false);
 
   const prevBallCountRef = useRef<number>(0);
   const prevStatusRef = useRef<string>('');
   const prevClaimWindowRef = useRef<boolean>(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Centralized sign out handler
-  const handleLogout = () => {
-    try {
-      localStorage.removeItem('bingo_user');
-    } catch {}
+  const resetClientSessionState = (noticeMessage: string | null = null) => {
+    clearAuthSession();
     setCurrentUser(null);
     setCards([]);
+    setNotifications([]);
+    setUnreadNotificationsCount(0);
+    setLatestNotificationToast(null);
     setShowAdminPanel(false);
     setIsMenuOpen(false);
     setIsSettingsOpen(false);
     setIsProfileOpen(false);
+    setIsWalletsOpen(false);
+    setIsNotificationsOpen(false);
+    setIsSavedCardsOpen(false);
+    setIsHistoryOpen(false);
+    setActiveNavTab('game');
+    setAuthNotice(noticeMessage);
     setIsAuthOpen(true);
   };
 
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      resetClientSessionState('Your session expired or was revoked. Please sign in again.');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  // Centralized sign out handler (revokes server session token before clearing memory)
+  const handleLogout = () => {
+    if (getAuthToken()) {
+      void authFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    }
+    resetClientSessionState(null);
+  };
+
   // Centralized sign in / switch account handler
-  const handleLoginSuccess = (user: User) => {
-    try {
-      localStorage.setItem('bingo_user', JSON.stringify(user));
-    } catch {}
+  const handleLoginSuccess = (user: User, token: string) => {
+    setAuthToken(token);
+    setAuthNotice(null);
     setCurrentUser(user);
     setIsAuthOpen(false);
     if (user.role === 'admin' || user.role === 'host') {
       setShowAdminPanel(true);
+    } else {
+      setShowAdminPanel(false);
     }
   };
 
   // Fetch initial game state and cards
   const fetchGameAndCards = async () => {
     try {
-      const gameRes = await fetch('/api/game/current');
+      const gameRes = await fetchWithRetry('/api/game/current');
       if (gameRes.ok) {
         const gameData: GameSession = await gameRes.json();
         setGame(gameData);
@@ -167,10 +197,22 @@ export default function App() {
         prevClaimWindowRef.current = Boolean(gameData.claimWindowActive);
       }
 
-      if (currentUser?.id) {
-        const cardsRes = await fetch(`/api/game/cards?userId=${currentUser.id}`);
-        if (cardsRes.ok) {
-          const cardsData: BingoCard[] = await cardsRes.json();
+      if (currentUser?.id && getAuthToken()) {
+        const [cardsResult, meResult] = await Promise.allSettled([
+          authFetch('/api/game/cards'),
+          authFetch('/api/auth/me'),
+        ]);
+
+        if (meResult.status === 'fulfilled' && meResult.value.ok) {
+          const freshUser: User = await meResult.value.json();
+          setCurrentUser((prev) => {
+            if (!prev || prev.id !== freshUser.id) return prev;
+            return freshUser;
+          });
+        }
+
+        if (cardsResult.status === 'fulfilled' && cardsResult.value.ok) {
+          const cardsData: BingoCard[] = await cardsResult.value.json();
           setCards((prevCards) => {
             if (!prevCards || prevCards.length === 0) return cardsData;
             return cardsData.map((newCard) => {
@@ -188,35 +230,89 @@ export default function App() {
         setCards([]);
       }
     } catch (err) {
-      console.error('Error fetching game/cards:', err);
+      if (!isTransientNetworkError(err)) {
+        console.error('Error fetching game/cards:', err);
+      }
     } finally {
       setLoading(false);
     }
   };
 
-  // Only refetch on currentUser?.id switch (not on sound/preference adjustments)
+  // Refetch when authenticated user ID changes
   useEffect(() => {
     fetchGameAndCards();
+  }, [currentUser?.id]);
 
-    if (currentUser?.id) {
-      fetch(`/api/wallet?userId=${currentUser.id}`, {
-        headers: { 'x-user-id': currentUser.id },
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (data?.wallet && typeof data.wallet.availableBalance === 'number') {
-            setCurrentUser((prev) => {
-              if (!prev || prev.balance === data.wallet.availableBalance) return prev;
-              const updated = { ...prev, balance: data.wallet.availableBalance };
-              try {
-                localStorage.setItem('bingo_user', JSON.stringify(updated));
-              } catch {}
-              return updated;
-            });
-          }
-        })
-        .catch(() => {});
+  // Fetch player notifications & fallback poll every 20s
+  const fetchPlayerNotifications = async () => {
+    if (!currentUser?.id || !getAuthToken()) return;
+    setNotificationsLoading(true);
+    try {
+      const res = await authFetch('/api/notifications?limit=100');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Unable to load notifications.');
+      }
+      const data: NotificationListResponse = await res.json();
+      setNotifications(Array.isArray(data.notifications) ? data.notifications : []);
+      setUnreadNotificationsCount(Number(data.unreadCount ?? 0));
+      setNotificationsError(null);
+    } catch (err) {
+      setNotificationsError(err instanceof Error ? err.message : 'Unable to load notifications.');
+    } finally {
+      setNotificationsLoading(false);
     }
+  };
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    if (!currentUser?.id || !getAuthToken()) return;
+    try {
+      const res = await authFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setNotifications((prev) =>
+          prev.map((n) =>
+            n.id === notificationId ? { ...n, isRead: true, readAt: data.notification?.readAt || Date.now() } : n
+          )
+        );
+        if (typeof data.unreadCount === 'number') {
+          setUnreadNotificationsCount(data.unreadCount);
+        }
+      }
+    } catch {
+      // Ignore transient network error
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (!currentUser?.id || !getAuthToken()) return;
+    try {
+      const res = await authFetch('/api/notifications/read-all', {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const now = Date.now();
+        setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true, readAt: n.readAt ?? now })));
+        setUnreadNotificationsCount(0);
+      }
+    } catch {
+      // Ignore transient network error
+    }
+  };
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setNotifications([]);
+      setUnreadNotificationsCount(0);
+      return;
+    }
+    void fetchPlayerNotifications();
+    const timer = setInterval(() => {
+      void fetchPlayerNotifications();
+    }, 20000);
+    return () => clearInterval(timer);
   }, [currentUser?.id]);
 
   // Synchronize audio preferences without refetching cards or wiping local marks
@@ -232,10 +328,22 @@ export default function App() {
   useEffect(() => {
     let sse: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
 
-    const setupSSE = () => {
+    const setupSSE = async () => {
       try {
-        const url = `/api/game/events${currentUser?.id ? `?userId=${currentUser.id}` : ''}`;
+        let url = '/api/game/events';
+        if (currentUser?.id && getAuthToken()) {
+          const ticketRes = await authFetch('/api/auth/sse-ticket');
+          if (cancelled) return;
+          if (ticketRes.ok) {
+            const ticketData = await ticketRes.json().catch(() => ({}));
+            if (ticketData.ticket) {
+              url = `/api/game/events?ticket=${encodeURIComponent(ticketData.ticket)}`;
+            }
+          }
+        }
+        if (cancelled) return;
         sse = new EventSource(url);
 
         const handleGameUpdate = (updatedGame: GameSession) => {
@@ -383,39 +491,6 @@ export default function App() {
           fetchGameAndCards();
         });
 
-        sse.addEventListener('WALLET_UPDATED', (e: MessageEvent) => {
-          try {
-            const data = JSON.parse(e.data);
-            if (data.userId && currentUser && data.userId === currentUser.id && data.wallet) {
-              setCurrentUser((prev) => {
-                if (!prev) return prev;
-                const updated = { ...prev, balance: data.wallet.availableBalance };
-                try {
-                  localStorage.setItem('bingo_user', JSON.stringify(updated));
-                } catch {}
-                return updated;
-              });
-              window.dispatchEvent(new CustomEvent('bingo-wallet-updated', { detail: data }));
-            }
-          } catch {}
-        });
-
-        sse.addEventListener('DEPOSIT_UPDATED', (e: MessageEvent) => {
-          try {
-            const data = JSON.parse(e.data);
-            if (data.userId && currentUser && data.userId === currentUser.id) {
-              window.dispatchEvent(new CustomEvent('bingo-deposit-updated', { detail: data }));
-            }
-          } catch {}
-        });
-
-        sse.addEventListener('TELEBIRR_CONFIG_UPDATED', (e: MessageEvent) => {
-          try {
-            const data = JSON.parse(e.data);
-            window.dispatchEvent(new CustomEvent('bingo-telebirr-config-updated', { detail: data }));
-          } catch {}
-        });
-
         sse.addEventListener('CARD_REGISTERED', (e: MessageEvent) => {
           try {
             const reg = JSON.parse(e.data);
@@ -478,23 +553,52 @@ export default function App() {
           } catch {}
         });
 
+        sse.addEventListener('FINANCIAL_NOTIFICATION', (e: MessageEvent) => {
+          try {
+            const ntf: FinancialNotification = JSON.parse(e.data);
+            if (!ntf || !ntf.id) return;
+            setNotifications((prev) => {
+              if (prev.some((existing) => existing.id === ntf.id)) return prev;
+              setUnreadNotificationsCount((c) => c + (ntf.isRead ? 0 : 1));
+              return [ntf, ...prev].slice(0, 100);
+            });
+            if (userPreferences.notificationsEnabled) {
+              setLatestNotificationToast(ntf);
+              if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+              toastTimerRef.current = setTimeout(() => {
+                setLatestNotificationToast(null);
+              }, 7000);
+            }
+            void fetchGameAndCards();
+          } catch {}
+        });
+
         sse.onerror = () => {
           if (sse) sse.close();
-          if (!reconnectTimeout) {
+          if (!reconnectTimeout && !cancelled) {
             reconnectTimeout = setTimeout(() => {
               reconnectTimeout = null;
-              setupSSE();
+              void setupSSE();
             }, 2500);
           }
         };
       } catch (err) {
-        console.error('SSE initialization error:', err);
+        if (!isTransientNetworkError(err)) {
+          console.error('SSE initialization error:', err);
+        }
+        if (!reconnectTimeout && !cancelled) {
+          reconnectTimeout = setTimeout(() => {
+            reconnectTimeout = null;
+            void setupSSE();
+          }, 2500);
+        }
       }
     };
 
-    setupSSE();
+    void setupSSE();
 
     return () => {
+      cancelled = true;
       if (sse) sse.close();
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
     };
@@ -584,11 +688,10 @@ export default function App() {
   const handleConfirmDeleteCard = async (cardId: string) => {
     setIsDeletingCard(true);
     try {
-      const res = await fetch(`/api/game/cards/${cardId}`, {
+      const res = await authFetch(`/api/game/cards/${encodeURIComponent(cardId)}`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || '',
         },
       });
 
@@ -600,11 +703,19 @@ export default function App() {
         setRedoStack((prev) => prev.filter((act) => act.cardId !== cardId));
         setCardToDelete(null);
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to delete card.');
+        const err = await res.json().catch(() => ({}));
+        setClaimFeedback({
+          message: err.error || 'Failed to delete card.',
+          type: 'warning',
+        });
+        setTimeout(() => setClaimFeedback(null), 5000);
       }
     } catch {
-      alert('Network failure while deleting card.');
+      setClaimFeedback({
+        message: 'Network failure while deleting card.',
+        type: 'warning',
+      });
+      setTimeout(() => setClaimFeedback(null), 5000);
     } finally {
       setIsDeletingCard(false);
     }
@@ -686,7 +797,7 @@ export default function App() {
 
     // Persist card mark(s) to server
     for (const update of targetCardsToUpdate) {
-      fetch('/api/game/cards/mark', {
+      authFetch('/api/game/cards/mark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -695,7 +806,11 @@ export default function App() {
           col: update.col,
           isMarked: nextMarked,
         }),
-      }).catch((e) => console.error('Failed to persist mark:', e));
+      }).catch((e) => {
+        if (!isTransientNetworkError(e)) {
+          console.error('Failed to persist mark:', e);
+        }
+      });
     }
   };
 
@@ -727,7 +842,7 @@ export default function App() {
     setRedoStack((prev) => [...prev, lastAction]);
 
     for (const cell of allCells) {
-      fetch('/api/game/cards/mark', {
+      authFetch('/api/game/cards/mark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -768,7 +883,7 @@ export default function App() {
     setUndoStack((prev) => [...prev, actionToRedo]);
 
     for (const cell of allCells) {
-      fetch('/api/game/cards/mark', {
+      authFetch('/api/game/cards/mark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -788,12 +903,11 @@ export default function App() {
     setRegistrationConflictError(null);
 
     try {
-      const res = await fetch('/api/game/cards/register', {
+      const res = await authFetch('/api/game/cards/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cardId,
-          userId: currentUser.id,
           gameId: game.id,
         }),
       });
@@ -831,12 +945,11 @@ export default function App() {
     setClaimingCardId(cardId);
 
     try {
-      const res = await fetch('/api/game/claim', {
+      const res = await authFetch('/api/game/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           cardId,
-          userId: currentUser.id,
           clientMarked: targetCard.marked, // Atomic marks passed to avoid marking lag race conditions
         }),
       });
@@ -909,11 +1022,10 @@ export default function App() {
   const handleGenerateCards = async (count: number): Promise<boolean> => {
     if (!currentUser) return false;
     try {
-      const res = await fetch('/api/game/cards/generate', {
+      const res = await authFetch('/api/game/cards/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId: currentUser.id,
           count,
         }),
       });
@@ -956,17 +1068,6 @@ export default function App() {
         countdownSeconds={countdownSeconds}
         claimWindowSeconds={claimWindowSeconds}
         onReturnToPlayerApp={() => setShowAdminPanel(false)}
-        onSwitchUser={(userId) => {
-          setCurrentUser({
-            id: userId,
-            username: userId.includes('admin') ? 'admin_bob' : userId.includes('host') ? 'host_alice' : 'lucky_player',
-            displayName: userId.includes('admin') ? 'Admin Bob' : userId.includes('host') ? 'Host Alice' : 'Lucky Player',
-            email: `${userId}@bingo.app`,
-            role: userId.includes('admin') ? 'admin' : userId.includes('host') ? 'host' : 'player',
-            balance: 100.0,
-            stats: { gamesPlayed: 20, bingosWon: 4, cardsPlayed: 50 },
-          });
-        }}
         onRefreshGame={fetchGameAndCards}
         onLogout={handleLogout}
       />
@@ -974,14 +1075,11 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F5F7FB] flex flex-col antialiased text-[#1E293B]">
+    <div className="min-h-screen bg-[#1E293B] flex flex-col antialiased text-[#334155]">
       {/* Sticky Header */}
       <Header
         appName={userPreferences.customAppName}
         user={currentUser}
-        game={game}
-        countdownSeconds={countdownSeconds}
-        claimWindowSeconds={claimWindowSeconds}
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
         onUndo={handleUndo}
@@ -990,120 +1088,167 @@ export default function App() {
         onOpenMenu={() => setIsMenuOpen(true)}
         onOpenHostControls={() => setShowAdminPanel(true)}
         onOpenAuth={() => setIsAuthOpen(true)}
-        onOpenWallet={() => setIsWalletOpen(true)}
       />
 
-      {/* Main Player View Content
-          REQUIREMENT 2: Strict visual layout order:
-          1. Championship Information panel
-          2. Officially called Bingo numbers
-          3. Live Announcements
-          4. My Bingo Cards */}
-      <main className="max-w-4xl mx-auto w-full p-2 sm:p-3.5 space-y-2 sm:space-y-3 flex-1 pb-24">
+      {/* Main Player View Content */}
+      <main className="max-w-7xl mx-auto w-full px-3 py-3 sm:px-5 sm:py-5 space-y-3 sm:space-y-4 flex-1 pb-6 sm:pb-8 overflow-x-clip">
+        {/* Real-time Financial Notification Toast */}
+        {latestNotificationToast && (
+          <div className="bg-white text-[#334155] p-3.5 rounded-xl shadow-[var(--shadow-xs)] border border-[#E2E8F0] flex items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-[#f5f3ff] border border-[#ddd6fe] text-[#7C3AED] flex items-center justify-center shrink-0">
+                <Bell className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-display text-xs font-bold text-[#0F172A]">
+                  {latestNotificationToast.title}
+                </div>
+                <p className="text-xs text-[#475569] line-clamp-2">
+                  {latestNotificationToast.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsNotificationsOpen(true);
+                  setLatestNotificationToast(null);
+                }}
+                className="min-h-[36px] px-3 py-1 rounded-md bg-[#172554] hover:bg-[#1e3a8a] text-white text-xs font-display font-semibold cursor-pointer transition-colors"
+              >
+                View
+              </button>
+              <button
+                type="button"
+                onClick={() => setLatestNotificationToast(null)}
+                aria-label="Dismiss notification"
+                className="min-h-[36px] min-w-[36px] text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] text-xs font-bold rounded-md cursor-pointer transition-colors"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Claim Submission Feedback Toast */}
         {claimFeedback && (
-          <div className="bg-gradient-to-r from-blue-600 to-indigo-700 text-white p-3.5 rounded-2xl shadow-md border border-blue-400 flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 duration-300">
-            <div className="flex items-center gap-2.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              <p className="text-xs font-bold">{claimFeedback.message}</p>
+          <div
+            className={`p-3.5 rounded-xl shadow-[var(--shadow-xs)] border flex items-center justify-between gap-3 ${
+              claimFeedback.type === 'warning'
+                ? 'bg-[#FFFBEB] border-[#FDE68A] text-[#92400E]'
+                : 'bg-[#f0fdfa] border-[#99f6e4] text-[#0f766e]'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="text-xs font-display font-semibold">
+                {claimFeedback.message}
+              </span>
             </div>
             <button
               type="button"
               onClick={() => setClaimFeedback(null)}
-              className="text-white/80 hover:text-white text-xs font-bold px-2 py-0.5 rounded cursor-pointer"
+              aria-label="Dismiss message"
+              className="min-h-[36px] min-w-[36px] hover:bg-white/70 text-xs font-bold px-2 py-1 rounded-md cursor-pointer transition-colors shrink-0"
             >
               ✕
             </button>
           </div>
         )}
 
-        {/* 1. Championship Information Panel (with embedded 75-board, Blocked Cards & Winners) */}
-        <CollapsibleGameInfo
-          game={game}
-          calledNumbers={game?.calledNumbers || []}
-          latestBall={game?.currentNumber || null}
-          countdownSeconds={countdownSeconds}
-          completionSeconds={completionSeconds}
-          onNumberClick={(num) => setSelectedBallNumber(num)}
-          isHost={isHostOrAdmin}
-          onSelectWinnerCard={(winner) => setSelectedWinner(winner)}
-          onSelectBlockedCardId={(cardId) => {
-            const card = cards.find((c) => c.id === cardId);
-            if (card) {
-              setInspectingCard(card);
-            } else {
-              // Construct inspectable card representation
-              setInspectingCard({
-                id: cardId,
-                gameId: game?.id || 'game-active',
-                userId: 'player',
-                matrix: [
-                  [1, 16, 31, 46, 61],
-                  [2, 17, 32, 47, 62],
-                  [3, 18, 'FREE', 48, 63],
-                  [4, 19, 34, 49, 64],
-                  [5, 20, 35, 50, 65],
-                ],
-                marked: Array(5).fill(Array(5).fill(false)),
-                isRegistered: true,
-                isBlocked: true,
-                createdAt: Date.now(),
-                cardDateString: new Date().toISOString().split('T')[0],
-              });
-            }
-          }}
-        />
+        {/* Responsive 12-Col Dashboard Grid: Stacks cleanly on mobile/tablet, 2-col workspace on desktop */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-4 items-start">
+          {/* Left Column: Active Status / Countdown / Announcements + Game Info */}
+          <div className="lg:col-span-5 space-y-3 min-w-0">
+            <LiveAnnouncements
+              announcements={game?.announcements || []}
+              isServiceSuspended={game?.isServiceSuspended}
+              game={game}
+              countdownSeconds={countdownSeconds}
+              claimWindowSeconds={claimWindowSeconds}
+              completionSeconds={completionSeconds}
+            />
 
-        {/* 2. Officially Called Bingo Numbers */}
-        <CalledNumbersHistory
-          calledNumbers={game?.calledNumbers || []}
-          selectedNumber={selectedBallNumber}
-          onSelectBall={(ball) => setSelectedBallNumber(ball.number)}
-        />
+            <CollapsibleGameInfo
+              game={game}
+              calledNumbers={game?.calledNumbers || []}
+              latestBall={game?.currentNumber || null}
+              countdownSeconds={countdownSeconds}
+              completionSeconds={completionSeconds}
+              onNumberClick={(num) => setSelectedBallNumber(num)}
+              isHost={isHostOrAdmin}
+              onSelectWinnerCard={(winner) => setSelectedWinner(winner)}
+              onSelectBlockedCardId={(cardId) => {
+                const card = cards.find((c) => c.id === cardId);
+                if (card) {
+                  setInspectingCard(card);
+                } else {
+                  setInspectingCard({
+                    id: cardId,
+                    gameId: game?.id || 'game-active',
+                    userId: 'player',
+                    matrix: [
+                      [1, 16, 31, 46, 61],
+                      [2, 17, 32, 47, 62],
+                      [3, 18, 'FREE', 48, 63],
+                      [4, 19, 34, 49, 64],
+                      [5, 20, 35, 50, 65],
+                    ],
+                    marked: Array(5).fill(Array(5).fill(false)),
+                    isRegistered: true,
+                    isBlocked: true,
+                    createdAt: Date.now(),
+                    cardDateString: new Date().toISOString().split('T')[0],
+                  });
+                }
+              }}
+            />
+          </div>
 
-        {/* 3. Live Announcements (Scoped to current game) */}
-        <LiveAnnouncements
-          announcements={game?.announcements || []}
-          isServiceSuspended={game?.isServiceSuspended}
-          game={game}
-          claimWindowSeconds={claimWindowSeconds}
-        />
+          {/* Right Column: Called Numbers Stream & Player Bingo Cards */}
+          <div className="lg:col-span-7 space-y-3 min-w-0">
+            <CalledNumbersHistory
+              calledNumbers={game?.calledNumbers || []}
+              selectedNumber={selectedBallNumber}
+              onSelectBall={(ball) => setSelectedBallNumber(ball.number)}
+            />
 
-        {/* 4. My Bingo Cards (with top-right 'X' delete button, zero auto-highlighting, manual marking) */}
-        <BingoCardView
-          cards={cards}
-          calledNumbers={(game?.calledNumbers || []).map((b) => b.number)}
-          gameStatus={game?.status || 'setup'}
-          registrationOpen={Boolean(game?.registrationOpen)}
-          claimWindowActive={Boolean(game?.claimWindowActive)}
-          claimWindowSeconds={claimWindowSeconds}
-          blockedCards={game?.blockedCards || []}
-          gridColumns={userPreferences.gridColumns}
-          sortBy={userPreferences.sortBy}
-          onToggleMark={handleToggleMark}
-          onRegisterCard={handleRegisterCard}
-          onRegisterAllCards={handleRegisterAllCards}
-          onClaimBingo={handleClaimBingo}
-          onPromptDeleteCard={(card) => setCardToDelete(card)}
-          onSetGridColumns={(cols) => setUserPreferences((prev) => ({ ...prev, gridColumns: cols }))}
-          registeringCardId={registeringCardId}
-          claimingCardId={claimingCardId}
-          registrationConflictError={registrationConflictError}
-        />
+            <BingoCardView
+              cards={cards}
+              calledNumbers={(game?.calledNumbers || []).map((b) => b.number)}
+              gameStatus={game?.status || 'setup'}
+              registrationOpen={Boolean(game?.registrationOpen)}
+              claimWindowActive={Boolean(game?.claimWindowActive)}
+              claimWindowSeconds={claimWindowSeconds}
+              blockedCards={game?.blockedCards || []}
+              gridColumns={userPreferences.gridColumns}
+              sortBy={userPreferences.sortBy}
+              autoComplete={userPreferences.autoComplete}
+              onToggleAutoComplete={() =>
+                setUserPreferences((prev) => ({ ...prev, autoComplete: !prev.autoComplete }))
+              }
+              onSetSortBy={(sortBy) =>
+                setUserPreferences((prev) => ({ ...prev, sortBy }))
+              }
+              onToggleMark={handleToggleMark}
+              onRegisterCard={handleRegisterCard}
+              onRegisterAllCards={handleRegisterAllCards}
+              onClaimBingo={handleClaimBingo}
+              onPromptDeleteCard={(card) => setCardToDelete(card)}
+              onInspectCard={(card) => setInspectingCard(card)}
+              onSetGridColumns={(cols) => setUserPreferences((prev) => ({ ...prev, gridColumns: cols }))}
+              onOpenGenerateCards={() => setIsGenerateOpen(true)}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              registeringCardId={registeringCardId}
+              claimingCardId={claimingCardId}
+              registrationConflictError={registrationConflictError}
+            />
+          </div>
+        </div>
       </main>
-
-      {/* Floating Action Button (+) to Generate Cards */}
-      <div className="fixed bottom-5 right-5 z-20">
-        <button
-          type="button"
-          onClick={() => setIsGenerateOpen(true)}
-          className="w-13 h-13 rounded-2xl bg-gradient-to-tr from-rose-600 via-rose-500 to-indigo-600 hover:from-rose-500 hover:to-indigo-500 active:scale-95 text-white shadow-xl flex items-center justify-center transition cursor-pointer ring-4 ring-rose-500/20"
-          title={language === 'am' ? 'የቢንጎ ካርዶችን ፍጠር' : 'Generate Bingo Cards'}
-          aria-label={language === 'am' ? 'የቢንጎ ካርዶችን ፍጠር' : 'Generate Bingo Cards'}
-        >
-          <Plus className="w-7 h-7 stroke-[2.5]" />
-        </button>
-      </div>
 
       {/* REQUIREMENT 3: Delete Card Confirmation Modal */}
       <DeleteCardModal
@@ -1141,6 +1286,11 @@ export default function App() {
       <ClaimCelebrationModal
         winner={celebrationWinner}
         onClose={() => setCelebrationWinner(null)}
+        onViewWallet={() => {
+          setActiveNavTab('wallets');
+          setWalletInitialTab('deposit');
+          setIsWalletsOpen(true);
+        }}
       />
 
       {/* Ball Detail Modal */}
@@ -1156,7 +1306,10 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        onClose={() => {
+          setIsSettingsOpen(false);
+          setActiveNavTab('game');
+        }}
         preferences={userPreferences}
         onUpdatePreferences={(newPrefs) =>
           setUserPreferences((prev) => ({ ...prev, ...newPrefs }))
@@ -1172,6 +1325,18 @@ export default function App() {
         activeItem={activeNavTab}
         onNavigate={(tab) => {
           setActiveNavTab(tab);
+          if (tab === 'wallets') {
+            setWalletInitialTab('deposit');
+            setIsWalletsOpen(true);
+          }
+          if (tab === 'transactions') {
+            setWalletInitialTab('history');
+            setIsWalletsOpen(true);
+          }
+          if (tab === 'notifications') {
+            setIsNotificationsOpen(true);
+            void fetchPlayerNotifications();
+          }
           if (tab === 'rules') setIsRulesOpen(true);
           if (tab === 'history') setIsHistoryOpen(true);
           if (tab === 'profile') setIsProfileOpen(true);
@@ -1182,19 +1347,75 @@ export default function App() {
         onOpenSavedCards={() => setIsSavedCardsOpen(true)}
         onOpenHostDashboard={isHostOrAdmin ? () => setShowAdminPanel(true) : undefined}
         onOpenAuth={() => setIsAuthOpen(true)}
-        onOpenWallet={() => setIsWalletOpen(true)}
+        unreadNotificationsCount={unreadNotificationsCount}
+      />
+
+      {/* Player Notification Center Modal */}
+      <NotificationCenterModal
+        isOpen={isNotificationsOpen}
+        onClose={() => {
+          setIsNotificationsOpen(false);
+          setActiveNavTab('game');
+        }}
+        notifications={notifications}
+        unreadCount={unreadNotificationsCount}
+        loading={notificationsLoading}
+        error={notificationsError}
+        onRefresh={() => void fetchPlayerNotifications()}
+        onMarkRead={(id) => void handleMarkNotificationRead(id)}
+        onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+        onOpenWallet={() => {
+          setActiveNavTab('wallets');
+          setWalletInitialTab('deposit');
+          setIsWalletsOpen(true);
+        }}
+      />
+
+      {/* Wallets Deposit Verification Portal */}
+      <WalletsModal
+        isOpen={isWalletsOpen}
+        onClose={() => {
+          setIsWalletsOpen(false);
+          setActiveNavTab('game');
+        }}
+        user={currentUser}
+        initialTab={walletInitialTab}
+        onOpenAuth={() => setIsAuthOpen(true)}
+        onBalanceUpdated={(newBalanceETB) => {
+          if (typeof newBalanceETB === 'number' && Number.isFinite(newBalanceETB)) {
+            setCurrentUser((prev) => (prev ? { ...prev, balance: newBalanceETB } : prev));
+          }
+          void fetchGameAndCards();
+          void fetchPlayerNotifications();
+        }}
       />
 
       {/* Game Rules Modal */}
-      <GameRulesModal isOpen={isRulesOpen} onClose={() => setIsRulesOpen(false)} />
+      <GameRulesModal
+        isOpen={isRulesOpen}
+        onClose={() => {
+          setIsRulesOpen(false);
+          setActiveNavTab('game');
+        }}
+      />
 
       {/* Game History Modal */}
-      <GameHistoryModal isOpen={isHistoryOpen} onClose={() => setIsHistoryOpen(false)} currentUser={currentUser} />
+      <GameHistoryModal
+        isOpen={isHistoryOpen}
+        onClose={() => {
+          setIsHistoryOpen(false);
+          setActiveNavTab('game');
+        }}
+        currentUser={currentUser}
+      />
 
       {/* Saved Cards Archive Modal */}
       <SavedCardsModal
         isOpen={isSavedCardsOpen}
-        onClose={() => setIsSavedCardsOpen(false)}
+        onClose={() => {
+          setIsSavedCardsOpen(false);
+          setActiveNavTab('game');
+        }}
         userId={currentUser?.id || ''}
         onCardRestored={(card) => setCards((prev) => [...prev, card])}
       />
@@ -1202,8 +1423,16 @@ export default function App() {
       {/* User Profile Modal */}
       <ProfileModal
         isOpen={isProfileOpen}
-        onClose={() => setIsProfileOpen(false)}
+        onClose={() => {
+          setIsProfileOpen(false);
+          setActiveNavTab('game');
+        }}
         user={currentUser}
+        onOpenWallets={() => {
+          setActiveNavTab('wallets');
+          setWalletInitialTab('deposit');
+          setIsWalletsOpen(true);
+        }}
       />
 
       {/* Authentication Modal */}
@@ -1212,22 +1441,12 @@ export default function App() {
         onClose={() => {
           if (currentUser) {
             setIsAuthOpen(false);
+            setAuthNotice(null);
           }
         }}
         onSuccess={handleLoginSuccess}
         canClose={Boolean(currentUser)}
-      />
-
-      {/* Real-Money Player Wallet Modal */}
-      <WalletModal
-        isOpen={isWalletOpen}
-        onClose={() => setIsWalletOpen(false)}
-        user={currentUser}
-        onBalanceUpdated={(newBal) => {
-          if (currentUser) {
-            setCurrentUser((prev) => (prev ? { ...prev, balance: newBal } : prev));
-          }
-        }}
+        notice={authNotice}
       />
     </div>
   );

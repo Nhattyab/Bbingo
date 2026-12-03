@@ -1,23 +1,23 @@
 import React, { useState, useEffect } from 'react';
 import {
-  X,
   History,
   Trophy,
   Award,
   Clock,
   ArrowLeft,
   Calendar,
-  Sparkles,
   ShieldAlert,
   CreditCard,
   Eye,
-  CheckCircle2,
+  Sparkles,
 } from 'lucide-react';
-import { HistoricalGame, User, BingoCard, BingoBall } from '../types/bingo';
-import { WINNING_RULE_LABELS, COLUMN_COLORS, getDisplayCardNumber } from '../utils/bingoRules';
+import { HistoricalGame, User, BingoCard } from '../types/bingo';
+import { COLUMN_COLORS, getDisplayCardNumber } from '../utils/bingoRules';
 import { BingoBoard75 } from './BingoBoard75';
 import { CardInspectModal } from './CardInspectModal';
 import { useLanguage } from '../context/LanguageContext';
+import { authFetch } from '../utils/apiClient';
+import { Badge, Button, Card, Dialog, DialogBody, Input } from './ui';
 
 interface GameHistoryModalProps {
   isOpen: boolean;
@@ -39,22 +39,23 @@ export const GameHistoryModal: React.FC<GameHistoryModalProps> = ({
   const [inspectedCard, setInspectingCard] = useState<BingoCard | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && currentUser?.id) {
       setLoading(true);
-      fetch('/api/admin/history')
-        .then((res) => res.json())
+      authFetch('/api/game/history')
+        .then((res) => (res.ok ? res.json() : []))
         .then((data) => {
           setGames(Array.isArray(data) ? data : []);
           setLoading(false);
         })
         .catch(() => setLoading(false));
+    } else if (isOpen) {
+      setGames([]);
+      setLoading(false);
     } else {
       setSelectedGame(null);
       setInspectingCard(null);
     }
-  }, [isOpen]);
-
-  if (!isOpen) return null;
+  }, [isOpen, currentUser?.id]);
 
   // 1. Filter games played by the current user
   const userPlayedGames = games.filter((g) => {
@@ -96,7 +97,6 @@ export const GameHistoryModal: React.FC<GameHistoryModalProps> = ({
   const getMyCardsForGame = (game: HistoricalGame): BingoCard[] => {
     if (!currentUser) return [];
     if (!game.participantCards) {
-      // If legacy historical game has winners matching current user
       const won = game.winners.find((w) => w.userId === currentUser.id);
       if (won) {
         return [
@@ -131,11 +131,17 @@ export const GameHistoryModal: React.FC<GameHistoryModalProps> = ({
     return game.participantCards.filter((c) => c.userId === currentUser.id);
   };
 
-  const getCardById = (game: HistoricalGame, cardId: string, fallbackWinner?: any, fallbackBlocked?: any): BingoCard => {
-    const found = game.participantCards?.find((c) => c.id === cardId || getDisplayCardNumber(c.id) === getDisplayCardNumber(cardId));
+  const getCardById = (
+    game: HistoricalGame,
+    cardId: string,
+    fallbackWinner?: any,
+    fallbackBlocked?: any
+  ): BingoCard => {
+    const found = game.participantCards?.find(
+      (c) => c.id === cardId || getDisplayCardNumber(c.id) === getDisplayCardNumber(cardId)
+    );
     if (found) return found;
 
-    // Fallback synthetic card representation for inspection
     return {
       id: cardId,
       gameId: game.id,
@@ -170,422 +176,407 @@ export const GameHistoryModal: React.FC<GameHistoryModalProps> = ({
     };
   };
 
+  const lastRecapBall =
+    selectedGame?.winningBall ||
+    (selectedGame?.ballSequence && selectedGame.ballSequence.length > 0
+      ? selectedGame.ballSequence[selectedGame.ballSequence.length - 1]
+      : null);
+
   return (
     <>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-        <div className="fixed inset-0" onClick={onClose} />
-
-        <div className="relative w-full max-w-2xl bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden z-10 max-h-[90vh] flex flex-col animate-in zoom-in-95 duration-200">
-          {/* Header */}
-          <div className="p-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-2.5">
-              {selectedGame ? (
-                <button
-                  type="button"
-                  onClick={() => setSelectedGame(null)}
-                  className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
-                  title="Back to game history"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-              ) : (
-                <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center text-white">
-                  <History className="w-5 h-5" />
-                </div>
-              )}
-              <div>
-                <h3 className="font-bold text-sm">
-                  {selectedGame ? `${t.recapTitle}: ${selectedGame.gameCode}` : t.myGameHistoryTitle}
-                </h3>
-                <p className="text-[11px] text-slate-400">
-                  {selectedGame
-                    ? t.recapSubtitle
-                    : t.myGameHistorySubtitle}
-                </p>
-              </div>
-            </div>
+      <Dialog
+        isOpen={isOpen}
+        onClose={onClose}
+        size="lg"
+        title={selectedGame ? `${t.recapTitle}: ${selectedGame.gameCode}` : t.myGameHistoryTitle}
+        subtitle={selectedGame ? t.recapSubtitle : t.myGameHistorySubtitle}
+        headerIcon={
+          selectedGame ? (
             <button
               type="button"
-              onClick={onClose}
-              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+              onClick={() => setSelectedGame(null)}
+              aria-label="Back to game history"
+              className="w-full h-full flex items-center justify-center cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4" />
             </button>
-          </div>
-
-          {/* Modal Body */}
-          <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4 text-xs text-slate-700">
+          ) : (
+            <History className="w-4 h-4" />
+          )
+        }
+        footer={
+          <div className="flex items-center justify-between gap-2 w-full">
             {selectedGame ? (
-              /* ================= RECAP VIEW ================= */
-              <div className="space-y-4">
-                {/* 1. Top Section: Game code, winning rule, date & time, number of cards I registered */}
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 sm:p-4 space-y-2.5 shadow-2xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs sm:text-sm font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200">
-                        {selectedGame.gameCode}
-                      </span>
-                      <span className="text-xs font-bold text-slate-900">
-                        {selectedGame.title}
-                      </span>
-                    </div>
-                    <span className="text-[11px] font-semibold text-slate-500 flex items-center gap-1">
-                      <Clock className="w-3.5 h-3.5 text-slate-400" />
-                      {new Date(selectedGame.completedAt).toLocaleString()}
+              <Button
+                variant="outline"
+                size="sm"
+                leftIcon={<ArrowLeft className="w-3.5 h-3.5" />}
+                onClick={() => setSelectedGame(null)}
+              >
+                Back to List
+              </Button>
+            ) : (
+              <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                {filteredGames.length} {filteredGames.length === 1 ? 'game' : 'games'}
+              </span>
+            )}
+            <Button variant="neutral" size="sm" onClick={onClose}>
+              {t.close}
+            </Button>
+          </div>
+        }
+      >
+        <DialogBody className="space-y-4 text-xs text-[#475569]">
+          {selectedGame ? (
+            /* ================= RECAP VIEW ================= */
+            <div className="space-y-4">
+              {/* 1. Game summary */}
+              <Card variant="subtle" padding="sm" className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Badge variant="primary" size="sm" className="font-mono">
+                      {selectedGame.gameCode}
+                    </Badge>
+                    <span className="font-display font-bold text-[#0F172A] text-xs sm:text-sm truncate">
+                      {selectedGame.title}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-[#64748B] inline-flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5 text-[#64748B]" />
+                    {new Date(selectedGame.completedAt).toLocaleString()}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2.5 border-t border-[#E2E8F0]">
+                  <div>
+                    <span className="text-[11px] text-[#64748B] font-medium block">
+                      {t.activeWinningRule}
+                    </span>
+                    <span className="font-display font-bold text-[#172554]">
+                      {getRuleName(selectedGame.winningRule)}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-200/80 text-xs">
-                    <div>
-                      <span className="text-[10px] text-slate-400 uppercase font-bold block">
-                        {t.activeWinningRule}
-                      </span>
-                      <span className="font-bold text-amber-700">
-                        {getRuleName(selectedGame.winningRule)}
-                      </span>
-                    </div>
+                  <div>
+                    <span className="text-[11px] text-[#64748B] font-medium block">
+                      {t.cardsRegisteredByMe}
+                    </span>
+                    <span className="font-mono tabular-nums font-bold text-[#0F172A]">
+                      {getMyCardsForGame(selectedGame).length}
+                    </span>
+                  </div>
 
-                    <div>
-                      <span className="text-[10px] text-slate-400 uppercase font-bold block">
-                        {t.cardsRegisteredByMe}
-                      </span>
-                      <span className="font-mono font-bold text-blue-700">
-                        {getMyCardsForGame(selectedGame).length}
-                      </span>
-                    </div>
-
-                    <div>
-                      <span className="text-[10px] text-slate-400 uppercase font-bold block">
-                        {t.pool}
-                      </span>
-                      <span className="font-mono font-bold text-emerald-600">
-                        ${selectedGame.prizePool.toFixed(2)}
-                      </span>
-                    </div>
+                  <div className="col-span-2 sm:col-span-1">
+                    <span className="text-[11px] text-[#64748B] font-medium block">
+                      {t.pool}
+                    </span>
+                    <span className="font-mono tabular-nums font-bold text-[#16A34A]">
+                      {selectedGame.prizePool.toFixed(2)} ETB
+                    </span>
                   </div>
                 </div>
+              </Card>
 
-                {/* 2. Middle Section: The 75 Bingo Board with called numbers marked */}
-                <div>
-                  <h4 className="font-bold text-xs text-slate-900 uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>{t.masterBoardTitle}</span>
-                  </h4>
-                  <BingoBoard75
-                    calledNumbers={selectedGame.ballSequence || []}
-                    latestBall={selectedGame.winningBall || null}
-                  />
-                </div>
-
-                {/* 3. Below Board: The Last Winning Number */}
-                <div className="bg-amber-50/90 border border-amber-200 rounded-2xl p-3 sm:p-3.5 flex items-center justify-between gap-3 shadow-2xs">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center font-black text-sm shadow-xs">
-                      <Trophy className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] uppercase font-bold text-amber-900 block">
-                        {t.lastWinningNumber}
-                      </span>
-                      <span className="text-xs font-semibold text-amber-800">
-                        {t.lastWinningNumberDesc}
-                      </span>
-                    </div>
-                  </div>
-
-                  {selectedGame.winningBall ? (
-                    <div className="flex items-center gap-1.5 bg-white border border-amber-300 px-3 py-1.5 rounded-xl shadow-2xs">
-                      <span
-                        className={`w-6 h-6 rounded-full flex items-center justify-center font-black text-xs text-white ${
-                          COLUMN_COLORS[selectedGame.winningBall.letter]?.bg || 'bg-blue-600'
-                        }`}
-                      >
-                        {selectedGame.winningBall.letter}
-                      </span>
-                      <span className="font-mono font-black text-base text-slate-900">
-                        {selectedGame.winningBall.number}
-                      </span>
-                    </div>
-                  ) : selectedGame.ballSequence && selectedGame.ballSequence.length > 0 ? (
-                    (() => {
-                      const lastBall = selectedGame.ballSequence[selectedGame.ballSequence.length - 1];
-                      return (
-                        <div className="flex items-center gap-1.5 bg-white border border-amber-300 px-3 py-1.5 rounded-xl shadow-2xs">
-                          <span
-                            className={`w-6 h-6 rounded-full flex items-center justify-center font-black text-xs text-white ${
-                              COLUMN_COLORS[lastBall.letter]?.bg || 'bg-blue-600'
-                            }`}
-                          >
-                            {lastBall.letter}
-                          </span>
-                          <span className="font-mono font-black text-base text-slate-900">
-                            {lastBall.number}
-                          </span>
-                        </div>
-                      );
-                    })()
-                  ) : (
-                    <span className="text-xs font-semibold text-slate-400">N/A</span>
-                  )}
-                </div>
-
-                {/* 4. Three Rows at the end:
-                    Row 1: My registered cards with corresponding IDs (click to inspect)
-                    Row 2: Winners cards with corresponding IDs (click to inspect)
-                    Row 3: Blocked cards with corresponding IDs (click to inspect) */}
-                <div className="space-y-3 pt-2">
-                  {/* Row 1: My Registered Cards */}
-                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
-                        <CreditCard className="w-3.5 h-3.5 text-blue-600" />
-                        <span>{t.row1MyCards}</span>
-                      </div>
-                      <span className="text-[10px] text-slate-400">{t.clickToInspect}</span>
-                    </div>
-
-                    {getMyCardsForGame(selectedGame).length === 0 ? (
-                      <p className="text-slate-400 text-xs italic">
-                        {t.noCardsRegisteredByYou}
-                      </p>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        {getMyCardsForGame(selectedGame).map((c) => (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() => setInspectingCard(c)}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-mono font-bold text-xs bg-blue-50 text-blue-700 hover:bg-blue-100 active:bg-blue-200 border border-blue-200 transition cursor-pointer shadow-2xs"
-                          >
-                            <Eye className="w-3 h-3 text-blue-500" />
-                            <span>#{getDisplayCardNumber(c.id)}</span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Row 2: Winners Cards */}
-                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
-                        <Trophy className="w-3.5 h-3.5 text-amber-500" />
-                        <span>{t.row2WinnersCards}</span>
-                      </div>
-                      <span className="text-[10px] text-slate-400">{t.clickToInspect}</span>
-                    </div>
-
-                    {(!selectedGame.winners || selectedGame.winners.length === 0) ? (
-                      <p className="text-slate-400 text-xs italic">{t.noConfirmedWinners}</p>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        {selectedGame.winners.map((w) => (
-                          <button
-                            key={w.id}
-                            type="button"
-                            onClick={() => setInspectingCard(getCardById(selectedGame, w.cardId, w))}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-mono font-bold text-xs bg-amber-50 text-amber-800 hover:bg-amber-100 active:bg-amber-200 border border-amber-300 transition cursor-pointer shadow-2xs"
-                          >
-                            <Award className="w-3.5 h-3.5 text-amber-600" />
-                            <span>#{getDisplayCardNumber(w.cardId)}</span>
-                            <span className="text-[10px] font-sans text-amber-900 bg-amber-200/70 px-1.5 py-0.2 rounded font-semibold">
-                              ${w.prizeAmount.toFixed(0)} ({w.displayName})
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Row 3: Blocked Cards */}
-                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
-                        <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
-                        <span>{t.row3BlockedCards}</span>
-                      </div>
-                      <span className="text-[10px] text-slate-400">{t.clickToInspect}</span>
-                    </div>
-
-                    {(!selectedGame.blockedCards || selectedGame.blockedCards.length === 0) ? (
-                      <p className="text-slate-400 text-xs italic">{t.noBlockedInRound}</p>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        {selectedGame.blockedCards.map((b) => (
-                          <button
-                            key={b.cardId}
-                            type="button"
-                            onClick={() => setInspectingCard(getCardById(selectedGame, b.cardId, undefined, b))}
-                            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-mono font-bold text-xs bg-rose-50 text-rose-700 hover:bg-rose-100 active:bg-rose-200 border border-rose-200 transition cursor-pointer shadow-2xs"
-                          >
-                            <ShieldAlert className="w-3 h-3 text-rose-500" />
-                            <span>#{getDisplayCardNumber(b.cardId)}</span>
-                            <span className="text-[10px] font-sans text-rose-600">
-                              ({b.reason || 'Blocked'})
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
+              {/* 2. Master 75 Board */}
+              <div className="space-y-2">
+                <h4 className="font-display font-bold text-xs text-[#0F172A] flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#7C3AED]" />
+                  <span>{t.masterBoardTitle}</span>
+                </h4>
+                <BingoBoard75
+                  calledNumbers={selectedGame.ballSequence || []}
+                  latestBall={selectedGame.winningBall || null}
+                />
               </div>
-            ) : (
-              /* ================= LIST VIEW WITH DATE FILTER ================= */
-              <div className="space-y-3.5">
-                {/* Date Filters Control Bar */}
-                <div className="bg-slate-50 border border-slate-200 p-3 rounded-2xl space-y-2">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                      <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>{t.filterByDate}</span>
-                    </div>
 
-                    {/* Quick filter chips */}
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => handleQuickFilter('all')}
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
-                          !fromDate && !toDate
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-                        }`}
-                      >
-                        {t.filterAll}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleQuickFilter(1)}
-                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 transition cursor-pointer"
-                      >
-                        {t.filterToday}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleQuickFilter(7)}
-                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 transition cursor-pointer"
-                      >
-                        {t.filter7Days}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleQuickFilter(30)}
-                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 transition cursor-pointer"
-                      >
-                        {t.filter30Days}
-                      </button>
-                    </div>
+              {/* 3. Last Winning Number */}
+              <Card
+                padding="sm"
+                className="bg-[#eff6ff] border-[#bfdbfe] flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-[#172554] text-white flex items-center justify-center shrink-0">
+                    <Trophy className="w-4 h-4 text-[#14B8A6]" />
                   </div>
-
-                  {/* Date Input Pickers */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-xl px-2.5 py-1 text-xs">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase">{t.fromDate}</span>
-                      <input
-                        type="date"
-                        value={fromDate}
-                        onChange={(e) => setFromDate(e.target.value)}
-                        className="bg-transparent text-xs text-slate-800 outline-none cursor-pointer"
-                      />
-                    </div>
-                    <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-xl px-2.5 py-1 text-xs">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase">{t.toDate}</span>
-                      <input
-                        type="date"
-                        value={toDate}
-                        onChange={(e) => setToDate(e.target.value)}
-                        className="bg-transparent text-xs text-slate-800 outline-none cursor-pointer"
-                      />
-                    </div>
-                    {(fromDate || toDate) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setFromDate('');
-                          setToDate('');
-                        }}
-                        className="text-[10px] text-blue-600 font-semibold hover:underline px-1 cursor-pointer"
-                      >
-                        {t.clearFilters}
-                      </button>
-                    )}
+                  <div className="min-w-0">
+                    <span className="text-[11px] font-display font-bold text-[#172554] block">
+                      {t.lastWinningNumber}
+                    </span>
+                    <span className="text-xs text-[#475569] truncate block">
+                      {t.lastWinningNumberDesc}
+                    </span>
                   </div>
                 </div>
 
-                {/* Games List */}
-                {loading ? (
-                  <div className="text-center py-10 text-slate-400">Loading your game history...</div>
-                ) : filteredGames.length === 0 ? (
-                  <div className="text-center py-10 bg-slate-50 rounded-2xl border border-dashed border-slate-200 p-6 space-y-1">
-                    <p className="font-bold text-slate-700">{t.noPlayedGamesFound}</p>
-                    <p className="text-slate-400 text-xs">
-                      {fromDate || toDate
-                        ? t.noGamesMatchFilter
-                        : 'You haven’t participated in any completed games yet.'}
-                    </p>
+                {lastRecapBall ? (
+                  <div className="flex items-center gap-2 bg-white border border-[#bfdbfe] px-3 py-1.5 rounded-lg shrink-0">
+                    <span
+                      className={`w-6 h-6 rounded-md flex items-center justify-center font-display font-bold text-xs text-white ${
+                        COLUMN_COLORS[lastRecapBall.letter]?.bg || 'bg-[#7C3AED]'
+                      }`}
+                    >
+                      {lastRecapBall.letter}
+                    </span>
+                    <span className="font-mono tabular-nums font-bold text-base text-[#0F172A]">
+                      {lastRecapBall.number}
+                    </span>
                   </div>
                 ) : (
-                  filteredGames.map((g) => {
+                  <span className="text-xs font-medium text-[#64748B]">N/A</span>
+                )}
+              </Card>
+
+              {/* 4. Registered / Winners / Blocked cards */}
+              <div className="space-y-3">
+                {/* Row 1: My Registered Cards */}
+                <Card padding="sm" className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-display font-bold text-xs text-[#0F172A] flex items-center gap-1.5">
+                      <CreditCard className="w-3.5 h-3.5 text-[#172554]" />
+                      <span>{t.row1MyCards}</span>
+                    </div>
+                    <span className="text-[11px] text-[#64748B]">{t.clickToInspect}</span>
+                  </div>
+
+                  {getMyCardsForGame(selectedGame).length === 0 ? (
+                    <p className="text-[#64748B] text-xs">{t.noCardsRegisteredByYou}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {getMyCardsForGame(selectedGame).map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setInspectingCard(c)}
+                          className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono tabular-nums font-bold text-xs bg-[#eff6ff] text-[#172554] hover:bg-[#dbeafe] border border-[#bfdbfe] transition-colors cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[#14B8A6]" />
+                          <span>#{getDisplayCardNumber(c.id)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </Card>
+
+                {/* Row 2: Winners Cards */}
+                <Card padding="sm" className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-display font-bold text-xs text-[#0F172A] flex items-center gap-1.5">
+                      <Trophy className="w-3.5 h-3.5 text-[#14B8A6]" />
+                      <span>{t.row2WinnersCards}</span>
+                    </div>
+                    <span className="text-[11px] text-[#64748B]">{t.clickToInspect}</span>
+                  </div>
+
+                  {!selectedGame.winners || selectedGame.winners.length === 0 ? (
+                    <p className="text-[#64748B] text-xs">{t.noConfirmedWinners}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {selectedGame.winners.map((w) => (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => setInspectingCard(getCardById(selectedGame, w.cardId, w))}
+                          className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono tabular-nums font-bold text-xs bg-[#F0FDF4] text-[#166534] hover:bg-[#DCFCE7] border border-[#BBF7D0] transition-colors cursor-pointer"
+                        >
+                          <Award className="w-3.5 h-3.5 text-[#16A34A] shrink-0" />
+                          <span>#{getDisplayCardNumber(w.cardId)}</span>
+                          <Badge variant="success" size="sm">
+                            +{w.prizeAmount.toFixed(0)} ETB ({w.displayName})
+                          </Badge>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </Card>
+
+                {/* Row 3: Blocked Cards */}
+                <Card padding="sm" className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-display font-bold text-xs text-[#0F172A] flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5 text-[#DC2626]" />
+                      <span>{t.row3BlockedCards}</span>
+                    </div>
+                    <span className="text-[11px] text-[#64748B]">{t.clickToInspect}</span>
+                  </div>
+
+                  {!selectedGame.blockedCards || selectedGame.blockedCards.length === 0 ? (
+                    <p className="text-[#64748B] text-xs">{t.noBlockedInRound}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {selectedGame.blockedCards.map((b) => (
+                        <button
+                          key={b.cardId}
+                          type="button"
+                          onClick={() =>
+                            setInspectingCard(getCardById(selectedGame, b.cardId, undefined, b))
+                          }
+                          className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono tabular-nums font-bold text-xs bg-[#FEF2F2] text-[#991B1B] hover:bg-[#FEE2E2] border border-[#FECACA] transition-colors cursor-pointer"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5 text-[#DC2626] shrink-0" />
+                          <span>#{getDisplayCardNumber(b.cardId)}</span>
+                          <span className="font-sans font-medium text-[11px] text-[#991B1B]">
+                            ({b.reason || 'Blocked'})
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </Card>
+              </div>
+            </div>
+          ) : (
+            /* ================= LIST VIEW WITH DATE FILTER ================= */
+            <div className="space-y-3.5">
+              {/* Date Filters Control Bar */}
+              <Card variant="subtle" padding="sm" className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 text-xs font-display font-bold text-[#0F172A]">
+                    <Calendar className="w-3.5 h-3.5 text-[#172554]" />
+                    <span>{t.filterByDate}</span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { label: t.filterAll, val: 'all' as const, active: !fromDate && !toDate },
+                      { label: t.filterToday, val: 1, active: false },
+                      { label: t.filter7Days, val: 7, active: false },
+                      { label: t.filter30Days, val: 30, active: false },
+                    ].map((chip) => (
+                      <button
+                        key={chip.label}
+                        type="button"
+                        onClick={() => handleQuickFilter(chip.val)}
+                        className={`min-h-[32px] px-2.5 py-1 rounded-lg text-[11px] font-display font-semibold transition-colors cursor-pointer ${
+                          chip.active
+                            ? 'bg-[#172554] text-white'
+                            : 'bg-white text-[#475569] border border-[#CBD5E1] hover:bg-[#F1F5F9] hover:text-[#0F172A]'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                  <Input
+                    type="date"
+                    label={t.fromDate}
+                    value={fromDate}
+                    onChange={(e) => setFromDate(e.target.value)}
+                  />
+                  <Input
+                    type="date"
+                    label={t.toDate}
+                    value={toDate}
+                    onChange={(e) => setToDate(e.target.value)}
+                  />
+                </div>
+                {(fromDate || toDate) && (
+                  <div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setFromDate('');
+                        setToDate('');
+                      }}
+                    >
+                      {t.clearFilters}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
+              {/* Games List */}
+              {loading ? (
+                <div className="space-y-2.5 py-2">
+                  {[1, 2, 3].map((n) => (
+                    <div key={n} className="h-24 rounded-xl bg-[#F1F5F9]" />
+                  ))}
+                </div>
+              ) : filteredGames.length === 0 ? (
+                <Card variant="subtle" padding="lg" className="text-center border-dashed space-y-1">
+                  <p className="font-display font-bold text-[#0F172A] text-sm">
+                    {t.noPlayedGamesFound}
+                  </p>
+                  <p className="text-[#64748B] text-xs">
+                    {fromDate || toDate
+                      ? t.noGamesMatchFilter
+                      : 'You haven’t participated in any completed games yet.'}
+                  </p>
+                </Card>
+              ) : (
+                <div className="space-y-2.5">
+                  {filteredGames.map((g) => {
                     const myCards = getMyCardsForGame(g);
                     return (
-                      <div
-                        key={g.id}
-                        className="p-3.5 bg-white hover:bg-slate-50/90 rounded-2xl border border-slate-200 shadow-2xs transition space-y-2.5"
-                      >
+                      <Card key={g.id} padding="sm" className="space-y-2.5 hover:border-[#CBD5E1] transition-colors">
                         <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-xs font-black text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Badge variant="primary" size="sm" className="font-mono">
                               {g.gameCode}
+                            </Badge>
+                            <span className="font-display font-bold text-[#0F172A] text-xs truncate">
+                              {g.title}
                             </span>
-                            <span className="font-bold text-slate-900 text-xs">{g.title}</span>
                           </div>
-                          <span className="text-[11px] text-slate-500 font-medium">
-                            {new Date(g.completedAt).toLocaleDateString()} at{' '}
-                            {new Date(g.completedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                            {new Date(g.completedAt).toLocaleDateString()} ·{' '}
+                            {new Date(g.completedAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
                           </span>
                         </div>
 
-                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-600">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-[#475569]">
                           <span>
-                            {t.activeWinningRule}: <strong className="text-slate-800">{getRuleName(g.winningRule)}</strong>
+                            {t.activeWinningRule}:{' '}
+                            <strong className="text-[#0F172A]">{getRuleName(g.winningRule)}</strong>
                           </span>
                           <span>
-                            {t.cardsRegisteredByMe}: <strong className="text-blue-700 font-mono">{myCards.length}</strong>
+                            {t.cardsRegisteredByMe}:{' '}
+                            <strong className="text-[#0F172A] font-mono tabular-nums">
+                              {myCards.length}
+                            </strong>
                           </span>
                           <span>
-                            {t.pool}: <strong className="text-emerald-600 font-mono">${g.prizePool.toFixed(2)}</strong>
+                            {t.pool}:{' '}
+                            <strong className="text-[#16A34A] font-mono tabular-nums">
+                              {g.prizePool.toFixed(2)} ETB
+                            </strong>
                           </span>
                         </div>
 
-                        <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1 truncate">
-                            <Trophy className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        <div className="pt-2.5 border-t border-[#E2E8F0] flex items-center justify-between gap-2 flex-wrap">
+                          <div className="text-[11px] text-[#475569] flex items-center gap-1.5 min-w-0">
+                            <Trophy className="w-3.5 h-3.5 text-[#14B8A6] shrink-0" />
                             <span className="truncate">
                               Winner: {g.winners?.map((w) => w.displayName).join(', ') || 'None'}
                             </span>
                           </div>
 
-                          <button
-                            type="button"
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            leftIcon={<Eye className="w-3.5 h-3.5" />}
                             onClick={() => setSelectedGame(g)}
-                            className="flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:from-blue-800 active:to-indigo-800 text-white rounded-xl font-bold text-xs shadow-2xs transition cursor-pointer shrink-0"
                           >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>{t.showDetailsRecap}</span>
-                          </button>
+                            {t.showDetailsRecap}
+                          </Button>
                         </div>
-                      </div>
+                      </Card>
                     );
-                  })
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </DialogBody>
+      </Dialog>
 
-      {/* Card Inspection Modal (when an ID is clicked in Recap) */}
+      {/* Card Inspection Modal */}
       {inspectedCard && (
         <CardInspectModal
           card={inspectedCard}

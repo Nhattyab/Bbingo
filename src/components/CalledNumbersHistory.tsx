@@ -1,7 +1,8 @@
 import React from 'react';
 import { BingoBall } from '../types/bingo';
 import { COLUMN_COLORS } from '../utils/bingoRules';
-import { Radio } from 'lucide-react';
+import { useLanguage } from '../context/LanguageContext';
+import { Badge, Card } from './ui';
 
 interface CalledNumbersHistoryProps {
   calledNumbers: BingoBall[];
@@ -14,74 +15,126 @@ export const CalledNumbersHistory: React.FC<CalledNumbersHistoryProps> = ({
   selectedNumber,
   onSelectBall,
 }) => {
-  // Reverse order: latest first
+  const { language, t } = useLanguage();
   const reversed = [...calledNumbers].reverse();
 
   if (calledNumbers.length === 0) {
     return (
-      <div className="bg-white rounded-xl sm:rounded-2xl shadow-xs border border-slate-200/80 p-2 sm:p-2.5 flex items-center justify-between text-[11px] sm:text-xs text-slate-500">
-        <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-slate-300"></span>
-          <span className="font-semibold text-slate-700">Called Numbers:</span>
-          <span>Waiting for host to call the first number...</span>
+      <Card padding="sm" className="px-3.5 py-3 flex items-center justify-between gap-2 text-xs text-[#475569]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-[#64748B] font-mono font-bold text-xs flex items-center justify-center shrink-0">
+            --
+          </div>
+          <div className="min-w-0">
+            <span className="font-display font-bold text-[#0F172A] block">
+              {language === 'am' ? 'የተጠሩ ቁጥሮች' : 'Called Numbers'}
+            </span>
+            <span className="text-[11px] text-[#64748B] truncate block">
+              {language === 'am'
+                ? 'አስተናጋጁ የመጀመሪያውን ቁጥር እስኪጠራ በመጠባበቅ ላይ...'
+                : 'Waiting for the first number call...'}
+            </span>
+          </div>
         </div>
-      </div>
+        <Badge variant="neutral" size="sm">
+          0/75
+        </Badge>
+      </Card>
     );
   }
 
   const latestBall = reversed[0];
+  const latestColor = COLUMN_COLORS[latestBall.letter];
 
   return (
-    <div className="bg-white rounded-xl sm:rounded-2xl shadow-xs border border-slate-200/80 p-2 sm:p-2.5 space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-[11px] sm:text-xs">
-          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span className="font-bold text-slate-900">Called Numbers</span>
-          <span className="font-mono text-[9px] sm:text-[10px] text-slate-500 bg-slate-100 px-1.5 py-0.2 rounded-full font-semibold">
-            {calledNumbers.length} Called
+    <Card padding="sm" className="p-3 sm:p-4 space-y-2.5 border-[#E2E8F0]">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs min-w-0">
+          <span className="font-display font-bold text-[#0F172A] truncate">
+            {language === 'am' ? 'የተጠሩ ቁጥሮች' : 'Called Numbers'}
           </span>
+          <Badge variant="accent" size="sm">
+            {calledNumbers.length}/75 {t.calledCount}
+          </Badge>
         </div>
 
-        {latestBall && (
-          <div className="flex items-center gap-1 text-[11px] sm:text-xs">
-            <span className="text-slate-500 font-medium">Latest:</span>
-            <span className="font-black text-[11px] sm:text-xs px-1.5 py-0.5 rounded-md bg-amber-400 text-slate-950 shadow-2xs animate-pulse font-mono">
-              {latestBall.letter}-{latestBall.number}
+        <span className="hidden sm:inline text-[11px] font-medium text-[#64748B]">
+          {language === 'am' ? 'ዝርዝር ለማየት ቁጥሩን ይጫኑ' : 'Tap any ball for details'}
+        </span>
+      </div>
+
+      {/* Prominent Latest Ball + Scrollable History Stream */}
+      <div className="flex items-center gap-3 min-w-0">
+        {/* Latest Ball Spotlight */}
+        <button
+          type="button"
+          onClick={() => onSelectBall?.(latestBall)}
+          className={`shrink-0 w-14 h-14 sm:w-16 sm:h-16 rounded-xl ${latestColor.bg} text-white ring-2 ring-[#7C3AED] ring-offset-2 ring-offset-white flex flex-col items-center justify-center cursor-pointer transition-transform active:scale-95 touch-manipulation shadow-[var(--shadow-sm)]`}
+          title={`${t.latestCall}: ${latestBall.letter}-${latestBall.number} (#${latestBall.sequence})`}
+          aria-label={`${t.latestCall}: ${latestBall.letter}-${latestBall.number}`}
+        >
+          <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider leading-none opacity-95">
+            {latestBall.letter}
+          </span>
+          <span className="text-xl sm:text-2xl font-mono tabular-nums font-extrabold leading-none mt-0.5">
+            {latestBall.number}
+          </span>
+          <span className="text-[9px] font-mono tabular-nums opacity-85 leading-none mt-0.5">
+            #{latestBall.sequence}
+          </span>
+        </button>
+
+        {/* Scrollable Previous Calls Stream */}
+        <div className="flex-1 min-w-0 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-[#64748B]">
+            <span className="font-display font-semibold text-[#475569]">
+              {t.latestCall}:{' '}
+              <strong className="font-mono tabular-nums text-[#172554]">
+                {latestBall.letter}-{latestBall.number}
+              </strong>
             </span>
+            {reversed.length > 1 && (
+              <span className="hidden sm:inline font-mono tabular-nums text-[10px]">
+                {language === 'am' ? 'የቀደሙ ቁጥሮች →' : 'Recent →'}
+              </span>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Horizontal Scrollable Ball Stream */}
-      <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 scrollbar-none">
-        {reversed.map((ball, idx) => {
-          const colColor = COLUMN_COLORS[ball.letter];
-          const isLatest = idx === 0;
-          const isSelected = selectedNumber === ball.number;
+          <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 admin-scrollbar">
+            {reversed.slice(1).length === 0 ? (
+              <span className="text-[11px] text-[#64748B] italic">
+                {language === 'am' ? 'የመጀመሪያው ቁጥር ተጠርቷል።' : 'First ball called.'}
+              </span>
+            ) : (
+              reversed.slice(1).map((ball) => {
+                const colColor = COLUMN_COLORS[ball.letter];
+                const isSelected = selectedNumber === ball.number;
 
-          return (
-            <button
-              key={`${ball.number}-${ball.sequence}`}
-              type="button"
-              onClick={() => onSelectBall?.(ball)}
-              className={`shrink-0 w-8.5 h-8.5 sm:w-10 sm:h-10 rounded-lg sm:rounded-xl flex flex-col items-center justify-center transition-all cursor-pointer select-none ${
-                isLatest
-                  ? 'bg-gradient-to-tr from-amber-400 to-amber-500 text-slate-950 font-black shadow-md ring-2 ring-amber-300 scale-102'
-                  : isSelected
-                  ? 'bg-indigo-600 text-white font-black shadow-md ring-2 ring-indigo-400 scale-102'
-                  : `${colColor.bg} text-white shadow-xs hover:scale-102`
-              }`}
-            >
-              <span className="text-[8px] sm:text-[9px] font-black uppercase tracking-tighter opacity-90 leading-none">
-                {ball.letter}
-              </span>
-              <span className="text-xs sm:text-sm font-extrabold leading-none mt-0.5 font-mono">
-                {ball.number}
-              </span>
-            </button>
-          );
-        })}
+                return (
+                  <button
+                    key={`${ball.number}-${ball.sequence}`}
+                    type="button"
+                    onClick={() => onSelectBall?.(ball)}
+                    className={`shrink-0 min-w-[44px] h-11 px-1.5 rounded-lg flex flex-col items-center justify-center transition-colors cursor-pointer select-none touch-manipulation ${
+                      isSelected
+                        ? 'bg-[#172554] text-white font-bold ring-2 ring-[#14B8A6]'
+                        : `${colColor.bg} text-white hover:opacity-90`
+                    }`}
+                    title={`${ball.letter}-${ball.number} (#${ball.sequence})`}
+                  >
+                    <span className="text-[9px] font-display font-bold uppercase leading-none opacity-90">
+                      {ball.letter}
+                    </span>
+                    <span className="text-sm font-mono tabular-nums font-bold leading-none mt-0.5">
+                      {ball.number}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
       </div>
-    </div>
+    </Card>
   );
 };

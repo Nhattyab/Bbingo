@@ -1,14 +1,19 @@
 import React from 'react';
-import { RotateCcw, RotateCw, Settings, Menu, ShieldAlert, Radio, Clock, Sparkles, Shield, LogIn, Globe, Wallet } from 'lucide-react';
-import { GameSession, User } from '../types/bingo';
+import {
+  RotateCcw,
+  RotateCw,
+  Settings,
+  Menu,
+  Shield,
+  LogIn,
+} from 'lucide-react';
+import { User } from '../types/bingo';
 import { useLanguage } from '../context/LanguageContext';
+import { Button, NavBar } from './ui';
 
 interface HeaderProps {
   appName: string;
   user: User | null;
-  game: GameSession | null;
-  countdownSeconds?: number;
-  claimWindowSeconds?: number;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -17,15 +22,11 @@ interface HeaderProps {
   onOpenMenu: () => void;
   onOpenHostControls: () => void;
   onOpenAuth: () => void;
-  onOpenWallet?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   appName,
   user,
-  game,
-  countdownSeconds,
-  claimWindowSeconds,
   canUndo,
   canRedo,
   onUndo,
@@ -34,152 +35,100 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenMenu,
   onOpenHostControls,
   onOpenAuth,
-  onOpenWallet,
 }) => {
-  const { language, toggleLanguage, t } = useLanguage();
-  // REQUIREMENT 6: Strictly check if user is an authorized host or admin
+  const { language, t } = useLanguage();
   const isHost = user?.role === 'host' || user?.role === 'admin';
 
-  const displayedAppName = language === 'am' && (!appName || appName === 'MY Bingo') ? t.appName : (appName || 'MY Bingo');
+  const displayedAppName =
+    language === 'am' && (!appName || appName === 'MY Bingo') ? t.appName : appName || 'MY Bingo';
 
   return (
-    <header className="sticky top-0 z-30 bg-gradient-to-r from-blue-700 via-indigo-700 to-purple-800 text-white shadow-md select-none">
-      <div className="max-w-4xl mx-auto px-3.5 py-2.5 flex items-center justify-between gap-2">
-        {/* Left: App Title and Live Indicator */}
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center gap-1.5">
-            <h1 className="text-lg md:text-xl font-extrabold tracking-tight truncate drop-shadow-xs font-sans">
-              {displayedAppName}
-            </h1>
-            {(game?.status === 'pre_game_countdown' || game?.status === 'starting_countdown') && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-black bg-amber-400 text-amber-950 uppercase tracking-wider animate-pulse shadow-xs">
-                <Clock className="w-3 h-3" />
-                {countdownSeconds && countdownSeconds > 0 ? `${t.startsIn} ${countdownSeconds}s` : t.startingSoon}
-              </span>
-            )}
-            {game?.autoCallActive && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-400 text-emerald-950 uppercase tracking-wider animate-pulse">
-                <Radio className="w-2.5 h-2.5" />
-                {t.auto}
-              </span>
-            )}
+    <NavBar className="border-b-[#CBD5E1]">
+      <div className="max-w-7xl mx-auto px-3 sm:px-5 h-[56px] flex items-center justify-between gap-2 sm:gap-4 min-w-0">
+        {/* Zone 1: Brand Mark & Wordmark */}
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-[#172554] text-white flex items-center justify-center font-display font-extrabold text-xs sm:text-sm tracking-tight shrink-0">
+            <span>75</span>
           </div>
+          <h1 className="font-display text-sm sm:text-base font-extrabold tracking-tight text-[#0F172A] truncate whitespace-nowrap">
+            {displayedAppName}
+          </h1>
         </div>
 
-        {/* Center / Right: Control Action Buttons */}
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-          {/* Functional Language Switch (English / Amharic) */}
-          <button
-            type="button"
-            onClick={toggleLanguage}
-            title={language === 'en' ? 'ቋንቋ ወደ አማርኛ ቀይር (Switch to Amharic)' : 'Switch language to English'}
-            aria-label="Language switch"
-            className="min-h-[36px] sm:min-h-[38px] px-2 sm:px-2.5 py-1 flex items-center gap-1.5 rounded-lg bg-white/15 hover:bg-white/25 active:bg-white/35 text-white font-bold text-xs border border-white/20 transition-all cursor-pointer shadow-2xs select-none"
-          >
-            <Globe className="w-3.5 h-3.5 text-blue-200 shrink-0" />
-            <span className="font-semibold tracking-wide text-[11px] sm:text-xs">
-              {language === 'en' ? 'አማ' : 'EN'}
-            </span>
-          </button>
-
-          {/* Undo Button */}
+        {/* Zone 2 & 3: Undo, Redo, Game Settings, Optional Host Button, Sign In / Menu */}
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 min-w-0">
           <button
             type="button"
             onClick={onUndo}
             disabled={!canUndo}
             title={canUndo ? t.undo : 'Nothing to undo'}
             aria-label={t.undo}
-            className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg transition-colors ${
-              canUndo
-                ? 'text-white hover:bg-white/20 active:bg-white/30 cursor-pointer'
-                : 'text-white/35 cursor-not-allowed'
-            }`}
+            className="min-h-[40px] min-w-[40px] rounded-lg bg-[#F8FAFC] hover:bg-[#F1F5F9] active:bg-[#E2E8F0] border border-[#E2E8F0] text-[#0F172A] disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer touch-manipulation"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
 
-          {/* Redo Button */}
           <button
             type="button"
             onClick={onRedo}
             disabled={!canRedo}
             title={canRedo ? t.redo : 'Nothing to redo'}
             aria-label={t.redo}
-            className={`min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg transition-colors ${
-              canRedo
-                ? 'text-white hover:bg-white/20 active:bg-white/30 cursor-pointer'
-                : 'text-white/35 cursor-not-allowed'
-            }`}
+            className="min-h-[40px] min-w-[40px] rounded-lg bg-[#F8FAFC] hover:bg-[#F1F5F9] active:bg-[#E2E8F0] border border-[#E2E8F0] text-[#0F172A] disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-colors cursor-pointer touch-manipulation"
           >
             <RotateCw className="w-4 h-4" />
           </button>
 
-          {/* Settings button */}
           <button
             type="button"
             onClick={onOpenSettings}
             title={t.settings}
             aria-label={t.settings}
-            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-white hover:bg-white/20 active:bg-white/30 transition-colors cursor-pointer"
+            className="min-h-[40px] min-w-[40px] sm:px-2.5 rounded-lg bg-[#F8FAFC] hover:bg-[#eff6ff] active:bg-[#E2E8F0] border border-[#E2E8F0] hover:border-[#bfdbfe] text-[#172554] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer touch-manipulation"
           >
-            <Settings className="w-4 h-4" />
+            <Settings className="w-4 h-4 shrink-0" />
+            <span className="hidden md:inline text-xs font-display font-semibold">{t.settings}</span>
           </button>
 
-          {/* Real-Money Wallet Balance Trigger */}
-          {user && (
-            <button
-              type="button"
-              onClick={onOpenWallet}
-              title="Open Real-Money Wallet & Telebirr Deposit/Withdrawal"
-              className="min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 py-1 flex items-center gap-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-emerald-950 font-black text-xs shadow-xs border border-emerald-300 transition-all cursor-pointer select-none"
-            >
-              <Wallet className="w-3.5 h-3.5 text-emerald-950" />
-              <span className="tracking-tight">
-                {user.balance !== undefined ? user.balance.toFixed(2) : '0.00'}{' '}
-                <span className="text-[10px] font-bold opacity-75">ETB</span>
-              </span>
-            </button>
-          )}
-
-          {/* REQUIREMENT 6: Host Controls Trigger - ONLY visible if user is an authorized host or admin */}
           {isHost && (
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="xs"
               onClick={onOpenHostControls}
               title={t.adminPanel}
               aria-label={t.adminPanel}
-              className="min-h-[38px] px-2.5 flex items-center gap-1 rounded-lg transition-colors bg-amber-500 text-slate-950 font-bold text-xs border border-amber-300 hover:bg-amber-400 cursor-pointer shadow-xs"
+              leftIcon={<Shield className="w-3.5 h-3.5" />}
+              className="hidden md:inline-flex min-h-[40px]"
             >
-              <Shield className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t.adminPanel}</span>
-            </button>
+              <span>{t.adminPanel}</span>
+            </Button>
           )}
 
-          {/* Sign In button when signed out */}
           {!user && (
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="xs"
               onClick={onOpenAuth}
               title={t.signIn}
-              className="min-h-[38px] px-3 flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer shadow-xs transition"
+              leftIcon={<LogIn className="w-3.5 h-3.5" />}
+              className="min-h-[40px]"
             >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>{t.signIn}</span>
-            </button>
+              <span className="hidden sm:inline">{t.signIn}</span>
+            </Button>
           )}
 
-          {/* Hamburger Menu Button */}
+          {/* Menu Button (Sidebar trigger) */}
           <button
             type="button"
             onClick={onOpenMenu}
             title={t.openMenu}
             aria-label={t.openMenu}
-            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-white hover:bg-white/20 active:bg-white/30 transition-colors cursor-pointer"
+            className="min-h-[40px] min-w-[40px] sm:min-h-[42px] sm:min-w-[42px] rounded-lg bg-[#172554] hover:bg-[#1e3a8a] text-white flex items-center justify-center transition-colors cursor-pointer shrink-0 touch-manipulation"
           >
             <Menu className="w-5 h-5" />
           </button>
         </div>
       </div>
-    </header>
+    </NavBar>
   );
 };

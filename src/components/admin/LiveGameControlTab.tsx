@@ -1,20 +1,8 @@
 import React, { useState } from 'react';
-import {
-  Play,
-  Pause,
-  RotateCcw,
-  Hash,
-  Volume2,
-  Clock,
-  Sparkles,
-  AlertOctagon,
-  ShieldAlert,
-  Search,
-  CheckCircle2,
-  Radio,
-} from 'lucide-react';
+import { Play, Pause, RotateCcw, Hash, AlertOctagon, Radio, AlertCircle } from 'lucide-react';
 import { GameSession, BingoBall } from '../../types/bingo';
 import { COLUMN_COLORS, WINNING_RULE_LABELS } from '../../utils/bingoRules';
+import { Badge, Button, Card, Input } from '../ui';
 
 interface LiveGameControlTabProps {
   game: GameSession | null;
@@ -48,9 +36,14 @@ export function LiveGameControlTab({
   onResetGame,
 }: LiveGameControlTabProps) {
   const [specificNum, setSpecificNum] = useState<string>('');
+  const [callWarning, setCallWarning] = useState<string | null>(null);
 
   if (!game) {
-    return <div className="p-8 text-slate-500">Loading live game control...</div>;
+    return (
+      <Card padding="lg" className="text-center text-xs text-[#737370]">
+        Loading live game control...
+      </Card>
+    );
   }
 
   const calledMap = new Map<number, BingoBall>();
@@ -66,10 +59,11 @@ export function LiveGameControlTab({
 
   const handleManualSpecificCall = (e: React.FormEvent) => {
     e.preventDefault();
+    setCallWarning(null);
     const num = parseInt(specificNum, 10);
     if (!isNaN(num) && num >= 1 && num <= 75) {
       if (calledMap.has(num)) {
-        alert(`Number ${num} has already been called.`);
+        setCallWarning(`Number ${num} has already been called.`);
         return;
       }
       onCallNumber(num);
@@ -78,228 +72,244 @@ export function LiveGameControlTab({
   };
 
   const isPlaying = game.status === 'in_progress' || game.status === 'running';
-  const isCountingDown = game.status === 'pre_game_countdown' || game.status === 'starting_countdown';
+  const isCountingDown =
+    game.status === 'pre_game_countdown' || game.status === 'starting_countdown';
   const isLiveOrCountingDown = isPlaying || isCountingDown;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Active State Countdown Banner */}
       {isCountingDown && (
-        <div className="bg-amber-500 text-white p-5 rounded-2xl shadow-sm flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <div className="w-14 h-14 bg-white/20 rounded-xl flex items-center justify-center text-3xl font-black tabular-nums">
-              {countdownSeconds}
+        <Card padding="md" className="bg-[#fffbeb] border-[#fde68a]">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 bg-[#b45309] text-white rounded-xl flex items-center justify-center text-2xl font-mono font-bold tabular-nums shrink-0">
+                {countdownSeconds}
+              </div>
+              <div>
+                <h3 className="font-display font-bold text-sm sm:text-base text-[#171717]">
+                  Pre-Game 15-Second Countdown Active
+                </h3>
+                <p className="text-xs text-[#92400e] mt-0.5">
+                  The game is starting in 15 seconds, get ready! Winning rule:{' '}
+                  {WINNING_RULE_LABELS[game.activeWinningRule] || 'Horizontal Line'}. Automatic ball calling begins after 5s buffer.
+                </p>
+              </div>
             </div>
-            <div>
-              <h3 className="font-bold text-lg">Pre-Game 15-Second Countdown Active</h3>
-              <p className="text-amber-100 text-xs mt-0.5">
-                The game is starting in 15 seconds, get ready! Winning rule:{' '}
-                {WINNING_RULE_LABELS[game.activeWinningRule] || 'Horizontal Line'}. Automatic ball calling begins after 5s buffer.
-              </p>
-            </div>
+            {onStopGameRound ? (
+              <Button variant="danger" size="sm" onClick={onStopGameRound}>
+                Stop Bingo
+              </Button>
+            ) : (
+              <Button variant="outline" size="sm" onClick={onCancelGame}>
+                Cancel Countdown
+              </Button>
+            )}
           </div>
-          {onStopGameRound ? (
-            <button
-              onClick={onStopGameRound}
-              className="px-4 py-2 bg-rose-700 text-white text-xs font-bold rounded-lg hover:bg-rose-800 transition cursor-pointer"
-            >
-              Stop Bingo
-            </button>
-          ) : (
-            <button
-              onClick={onCancelGame}
-              className="px-4 py-2 bg-white text-amber-700 text-xs font-bold rounded-lg hover:bg-amber-50 transition cursor-pointer"
-            >
-              Cancel Countdown
-            </button>
-          )}
-        </div>
+        </Card>
       )}
 
       {/* Claim Window Banner */}
       {game.claimWindowActive && (
-        <div className="bg-purple-600 text-white p-5 rounded-2xl shadow-sm flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <div className="w-14 h-14 bg-white/20 rounded-xl flex items-center justify-center text-3xl font-black tabular-nums">
+        <Card padding="md" className="bg-[#fdf2f6] border-[#f4c4d6]">
+          <div className="flex items-center gap-3.5">
+            <div className="w-12 h-12 bg-[#ba2961] text-white rounded-xl flex items-center justify-center text-2xl font-mono font-bold tabular-nums shrink-0">
               {claimWindowSeconds}
             </div>
             <div>
-              <h3 className="font-bold text-lg">15-Second Winner Claim Window Open</h3>
-              <p className="text-purple-100 text-xs mt-0.5">
-                A valid winner has claimed. Other eligible players have {claimWindowSeconds}s to claim Bingo before the game completes.
+              <h3 className="font-display font-bold text-sm sm:text-base text-[#171717]">
+                15-Second Winner Claim Window Open
+              </h3>
+              <p className="text-xs text-[#8a1c47] mt-0.5">
+                A valid winner has claimed. Other eligible players have{' '}
+                <span className="font-mono tabular-nums font-bold">{claimWindowSeconds}s</span> to claim Bingo before the game completes.
               </p>
             </div>
           </div>
-        </div>
+        </Card>
       )}
 
       {/* Primary Calling & Control Action Bar */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
-          {isLiveOrCountingDown ? (
-            <>
-              <button
-                type="button"
-                onClick={onPauseGame}
-                className="px-5 py-2.5 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer active:scale-95"
-              >
-                <Pause className="w-4 h-4" />
-                <span>Pause Game</span>
-              </button>
-
-              {onStopGameRound && (
-                <button
-                  type="button"
-                  onClick={onStopGameRound}
-                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer active:scale-95"
+      <Card padding="md" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {isLiveOrCountingDown ? (
+              <>
+                <Button
+                  variant="warning"
+                  size="sm"
+                  onClick={onPauseGame}
+                  leftIcon={<Pause className="w-3.5 h-3.5" />}
                 >
-                  <AlertOctagon className="w-4 h-4" />
-                  <span>Stop Bingo</span>
-                </button>
-              )}
-            </>
-          ) : game.status === 'paused' ? (
-            <>
-              <button
-                type="button"
-                onClick={onResumeGame}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer active:scale-95"
-              >
-                <Play className="w-4 h-4 fill-current" />
-                <span>Resume Game</span>
-              </button>
+                  Pause Game
+                </Button>
 
-              {onStopGameRound && (
-                <button
-                  type="button"
-                  onClick={onStopGameRound}
-                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer active:scale-95"
+                {onStopGameRound && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={onStopGameRound}
+                    leftIcon={<AlertOctagon className="w-3.5 h-3.5" />}
+                  >
+                    Stop Bingo
+                  </Button>
+                )}
+              </>
+            ) : game.status === 'paused' ? (
+              <>
+                <Button
+                  variant="success"
+                  size="sm"
+                  onClick={onResumeGame}
+                  leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
                 >
-                  <AlertOctagon className="w-4 h-4" />
-                  <span>Stop Bingo</span>
-                </button>
-              )}
+                  Resume Game
+                </Button>
 
-              <button
-                type="button"
-                onClick={onResetGame}
-                className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition flex items-center gap-2 cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>Reset Round</span>
-              </button>
-            </>
-          ) : game.status === 'stopped' ? (
-            <>
-              <button
-                type="button"
-                onClick={onResumeGame}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer active:scale-95"
-              >
-                <Play className="w-4 h-4 fill-current" />
-                <span>Resume Game</span>
-              </button>
+                {onStopGameRound && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={onStopGameRound}
+                    leftIcon={<AlertOctagon className="w-3.5 h-3.5" />}
+                  >
+                    Stop Bingo
+                  </Button>
+                )}
 
-              <button
-                type="button"
-                onClick={onResetGame}
-                className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition flex items-center gap-2 cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" />
-                <span>Reset Round</span>
-              </button>
-
-              {onOpenRegistration && (
-                <button
-                  type="button"
-                  onClick={onOpenRegistration}
-                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer"
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onResetGame}
+                  leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
                 >
-                  <span>Open Registration</span>
-                </button>
-              )}
-            </>
-          ) : game.status === 'setup' && onOpenRegistration ? (
-            <button
-              type="button"
-              onClick={onOpenRegistration}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer"
-            >
-              <span>Open Registration (Stage 2)</span>
-            </button>
-          ) : game.status === 'registration_open' && onCloseRegistration ? (
-            <button
-              type="button"
-              onClick={onCloseRegistration}
-              className="px-5 py-2.5 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer"
-            >
-              <span>Close Registration (Stage 4)</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onStartGame}
-              disabled={game.status !== 'registration_closed'}
-              className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Start Game (Stage 5)</span>
-            </button>
-          )}
+                  Reset Round
+                </Button>
+              </>
+            ) : game.status === 'stopped' ? (
+              <>
+                <Button
+                  variant="success"
+                  size="sm"
+                  onClick={onResumeGame}
+                  leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
+                >
+                  Resume Game
+                </Button>
 
-          <button
-            type="button"
-            onClick={() => onCallNumber()}
-            disabled={!isLiveOrCountingDown}
-            className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Hash className="w-4 h-4" />
-            <span>Call Next Ball</span>
-          </button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={onResetGame}
+                  leftIcon={<RotateCcw className="w-3.5 h-3.5" />}
+                >
+                  Reset Round
+                </Button>
 
-          <button
-            onClick={() => onToggleAutoCall(!game.autoCallActive)}
-            disabled={!isPlaying && game.status !== 'paused'}
-            className={`px-4 py-2.5 font-bold text-xs rounded-xl shadow-xs transition flex items-center gap-2 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-              game.autoCallActive
-                ? 'bg-rose-600 text-white hover:bg-rose-700'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <Radio className="w-4 h-4" />
-            <span>{game.autoCallActive ? 'Stop Auto' : 'Auto Caller (7s)'}</span>
-          </button>
+                {onOpenRegistration && (
+                  <Button variant="success" size="sm" onClick={onOpenRegistration}>
+                    Open Registration
+                  </Button>
+                )}
+              </>
+            ) : game.status === 'setup' && onOpenRegistration ? (
+              <Button variant="success" size="sm" onClick={onOpenRegistration}>
+                Open Registration (Stage 2)
+              </Button>
+            ) : game.status === 'registration_open' && onCloseRegistration ? (
+              <Button variant="warning" size="sm" onClick={onCloseRegistration}>
+                Close Registration (Stage 4)
+              </Button>
+            ) : (
+              <Button
+                variant="success"
+                size="sm"
+                onClick={onStartGame}
+                disabled={game.status !== 'registration_closed'}
+                leftIcon={<Play className="w-3.5 h-3.5 fill-current" />}
+              >
+                Start Game (Stage 5)
+              </Button>
+            )}
+
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => onCallNumber()}
+              disabled={!isLiveOrCountingDown}
+              leftIcon={<Hash className="w-3.5 h-3.5" />}
+            >
+              Call Next Ball
+            </Button>
+
+            <Button
+              variant={game.autoCallActive ? 'danger' : 'neutral'}
+              size="sm"
+              onClick={() => onToggleAutoCall(!game.autoCallActive)}
+              disabled={!isPlaying && game.status !== 'paused'}
+              leftIcon={<Radio className="w-3.5 h-3.5" />}
+            >
+              {game.autoCallActive ? 'Stop Auto' : `Auto Caller (${game.autoCallIntervalSeconds || 7}s)`}
+            </Button>
+          </div>
+
+          {/* Specific Manual Ball Calling Form */}
+          <form onSubmit={handleManualSpecificCall} className="flex items-center gap-2">
+            <Input
+              type="number"
+              min={1}
+              max={75}
+              tabular
+              value={specificNum}
+              onChange={(e) => {
+                setSpecificNum(e.target.value);
+                if (callWarning) setCallWarning(null);
+              }}
+              placeholder="Call # (1-75)"
+              disabled={game.status !== 'in_progress'}
+              containerClassName="w-32"
+            />
+            <Button
+              type="submit"
+              variant="secondary"
+              size="sm"
+              disabled={game.status !== 'in_progress' || !specificNum}
+            >
+              Call
+            </Button>
+          </form>
         </div>
+      </Card>
 
-        {/* Specific Manual Ball Calling Form */}
-        <form onSubmit={handleManualSpecificCall} className="flex items-center gap-2">
-          <input
-            type="number"
-            min={1}
-            max={75}
-            value={specificNum}
-            onChange={(e) => setSpecificNum(e.target.value)}
-            placeholder="Call # (1-75)"
-            disabled={game.status !== 'in_progress'}
-            className="w-32 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold focus:bg-white focus:outline-blue-600 transition"
-          />
-          <button
-            type="submit"
-            disabled={game.status !== 'in_progress' || !specificNum}
-            className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition cursor-pointer disabled:opacity-40"
-          >
-            Call
-          </button>
-        </form>
-      </div>
+      {callWarning && (
+        <div
+          role="alert"
+          className="px-4 py-3 rounded-xl bg-[#fffbeb] border border-[#fde68a] text-[#92400e] text-xs font-medium flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-[#b45309] shrink-0" />
+            <span>{callWarning}</span>
+          </div>
+          <Button variant="ghost" size="xs" onClick={() => setCallWarning(null)}>
+            Dismiss
+          </Button>
+        </div>
+      )}
 
       {/* 75-Ball Master Grid View */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="font-bold text-xs uppercase tracking-wider text-slate-500">
-            75-Ball Master Matrix
-          </h3>
-          <span className="font-mono text-xs text-slate-500">
+      <Card padding="md" className="space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h3 className="font-display font-bold text-xs text-[#171717]">
+              75-Ball Master Matrix
+            </h3>
+            {game.currentNumber && (
+              <Badge variant="secondary">
+                Latest: {game.currentNumber.letter}-{game.currentNumber.number}
+              </Badge>
+            )}
+          </div>
+          <span className="font-mono tabular-nums text-xs text-[#737370]">
             {game.calledNumbers.length} / 75 Balls Called
           </span>
         </div>
@@ -313,11 +323,11 @@ export function LiveGameControlTab({
             return (
               <div key={letter} className="flex items-center gap-1 sm:gap-2 w-full min-w-0">
                 <div
-                  className={`w-5 h-5 sm:w-7 sm:h-7 rounded sm:rounded-lg flex items-center justify-center font-black text-[9px] sm:text-xs text-white ${colColor.bg} shadow-xs shrink-0`}
+                  className={`w-6 h-6 sm:w-7 sm:h-7 rounded-md flex items-center justify-center font-display font-bold text-[10px] sm:text-xs text-white ${colColor.bg} shrink-0`}
                 >
                   {letter}
                 </div>
-                <div className="grid grid-cols-15 gap-[1.5px] sm:gap-1.5 flex-1 min-w-0">
+                <div className="grid grid-cols-15 gap-[2px] sm:gap-1.5 flex-1 min-w-0">
                   {numbers.map((num) => {
                     const isCalled = calledMap.has(num);
                     const isLatest = game.currentNumber?.number === num;
@@ -331,12 +341,12 @@ export function LiveGameControlTab({
                             onCallNumber(num);
                           }
                         }}
-                        className={`h-5 sm:h-7.5 rounded-[2px] sm:rounded-lg text-[8px] sm:text-xs font-bold flex items-center justify-center transition-all select-none p-0 min-w-0 ${
+                        className={`min-h-[28px] sm:h-8 rounded sm:rounded-md text-[9px] sm:text-xs font-mono tabular-nums font-bold flex items-center justify-center transition-colors select-none p-0 min-w-0 ${
                           isLatest
-                            ? 'bg-amber-400 text-slate-950 font-black ring-1 sm:ring-2 ring-slate-900 scale-105 shadow-sm'
+                            ? 'bg-[#ba2961] text-white ring-2 ring-[#171717]'
                             : isCalled
-                            ? 'bg-blue-600 text-white font-bold shadow-xs'
-                            : 'bg-slate-100 text-slate-400 hover:bg-slate-200 hover:text-slate-700 cursor-pointer'
+                            ? 'bg-[#8a6e0b] text-white'
+                            : 'bg-[#ededed] text-[#525250] hover:bg-[#e2e2e2] hover:text-[#171717] cursor-pointer'
                         }`}
                       >
                         {num}
@@ -348,7 +358,7 @@ export function LiveGameControlTab({
             );
           })}
         </div>
-      </div>
+      </Card>
     </div>
   );
 }

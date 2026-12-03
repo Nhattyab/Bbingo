@@ -1,6 +1,8 @@
 import React from 'react';
-import { X, ShieldAlert, CheckCircle2, AlertOctagon } from 'lucide-react';
+import { AlertOctagon, Eye, Star } from 'lucide-react';
 import { BingoCard, BingoBall } from '../../types/bingo';
+import { COLUMN_COLORS } from '../../utils/bingoRules';
+import { Button, Dialog, DialogBody } from '../ui';
 
 interface CardInspectModalProps {
   card: BingoCard | null;
@@ -20,38 +22,59 @@ export function CardInspectModal({
   if (!card) return null;
 
   const calledSet = new Set(calledNumbers.map((b) => b.number));
-  const headers = ['B', 'I', 'N', 'G', 'O'];
+  const headers = ['B', 'I', 'N', 'G', 'O'] as const;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl overflow-hidden border border-slate-200">
-        {/* Header */}
-        <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
-          <div>
-            <h3 className="font-bold text-sm">Inspect Bingo Card</h3>
-            <span className="text-[11px] font-mono text-blue-300">#{card.id}</span>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+    <Dialog
+      isOpen={Boolean(card)}
+      onClose={onClose}
+      size="md"
+      title="Inspect Bingo Card"
+      subtitle={`Card #${card.id}`}
+      headerIcon={<Eye className="w-4 h-4" />}
+      footer={
+        <div className="w-full flex items-center justify-between gap-2">
+          {card.isBlocked ? (
+            <Button
+              variant="success"
+              size="sm"
+              onClick={() => {
+                onUnblockCard(card.id);
+                onClose();
+              }}
+            >
+              Unblock Card
+            </Button>
+          ) : (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                onBlockCard(card.id);
+                onClose();
+              }}
+            >
+              Block Card
+            </Button>
+          )}
+          <Button variant="neutral" size="sm" onClick={onClose}>
+            Close
+          </Button>
         </div>
-
-        {/* Status notice */}
+      }
+    >
+      <DialogBody className="space-y-4">
         {card.isBlocked && (
-          <div className="bg-rose-50 border-b border-rose-200 px-4 py-2 flex items-center gap-2 text-xs text-rose-800 font-bold">
-            <AlertOctagon className="w-4 h-4 text-rose-600 shrink-0" />
+          <div className="bg-[#fef2f2] border border-[#fecaca] rounded-xl px-3.5 py-2.5 flex items-center gap-2 text-xs text-[#991b1b] font-semibold">
+            <AlertOctagon className="w-4 h-4 text-[#dc2626] shrink-0" />
             <span>Card is blocked: {card.blockReason || 'Blocked by host'}</span>
           </div>
         )}
 
-        {/* 5x5 Matrix */}
-        <div className="p-6">
-          <div className="grid grid-cols-5 gap-1.5 mb-2 text-center font-black text-sm text-slate-700">
+        <div>
+          <div className="grid grid-cols-5 gap-1.5 mb-2 text-center font-display font-bold text-xs text-white">
             {headers.map((h) => (
-              <div key={h} className="py-1 bg-slate-100 rounded-lg">
+              <div key={h} className={`py-1.5 rounded-lg ${COLUMN_COLORS[h].bg}`}>
                 {h}
               </div>
             ))}
@@ -67,21 +90,30 @@ export function CardInspectModal({
                 return (
                   <div
                     key={`${r}-${c}`}
-                    className={`aspect-square flex flex-col items-center justify-center rounded-xl font-bold text-sm border transition ${
+                    className={`aspect-square flex flex-col items-center justify-center rounded-xl font-mono tabular-nums font-bold text-sm border transition-colors ${
                       isFree
-                        ? 'bg-amber-100 border-amber-300 text-amber-900'
+                        ? 'bg-[#8a6e0b] border-[#735c09] text-white'
                         : isMarked
-                        ? 'bg-blue-600 text-white border-blue-700 shadow-xs'
+                        ? 'bg-[#8a6e0b] text-white border-[#735c09]'
                         : isCalled
-                        ? 'bg-blue-50 border-blue-200 text-blue-900'
-                        : 'bg-white border-slate-200 text-slate-800'
+                        ? 'bg-[#faf6e8] border-[#e5d8a7] text-[#5a4706]'
+                        : 'bg-white border-[#e5e5e3] text-[#171717]'
                     }`}
                   >
-                    <span>{isFree ? '★' : val}</span>
-                    {isMarked && !isFree && (
-                      <span className="text-[8px] uppercase tracking-wider font-semibold opacity-80">
-                        Marked
-                      </span>
+                    {isFree ? (
+                      <>
+                        <Star className="w-3.5 h-3.5 fill-current" />
+                        <span className="text-[8px] font-display font-bold mt-0.5">FREE</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{val}</span>
+                        {isMarked && (
+                          <span className="text-[8px] font-display uppercase tracking-wider font-semibold opacity-85">
+                            Marked
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                 );
@@ -89,39 +121,7 @@ export function CardInspectModal({
             )}
           </div>
         </div>
-
-        {/* Footer Actions */}
-        <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
-          {card.isBlocked ? (
-            <button
-              onClick={() => {
-                onUnblockCard(card.id);
-                onClose();
-              }}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold cursor-pointer transition"
-            >
-              Unblock Card
-            </button>
-          ) : (
-            <button
-              onClick={() => {
-                onBlockCard(card.id);
-                onClose();
-              }}
-              className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold cursor-pointer transition"
-            >
-              Block Card
-            </button>
-          )}
-
-          <button
-            onClick={onClose}
-            className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded-xl text-xs font-bold cursor-pointer transition"
-          >
-            Close
-          </button>
-        </div>
-      </div>
-    </div>
+      </DialogBody>
+    </Dialog>
   );
 }

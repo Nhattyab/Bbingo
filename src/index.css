@@ -1,26 +1,192 @@
 @import "tailwindcss";
 
+@theme {
+  --font-display: "Plus Jakarta Sans", "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif;
+  --font-sans: "Inter", "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-primary: #172554;
+  --color-primary-hover: #1e3a8a;
+  --color-primary-soft: #eff6ff;
+  --color-secondary: #7C3AED;
+  --color-secondary-hover: #6d28d9;
+  --color-secondary-soft: #f5f3ff;
+  --color-accent: #14B8A6;
+  --color-accent-hover: #0d9488;
+  --color-accent-soft: #f0fdfa;
+  --color-tertiary: #F1F5F9;
+  --color-canvas: #F8FAFC;
+  --color-surface: #FFFFFF;
+  --color-ink: #334155;
+}
+
+:root {
+  /* Brand Tokens */
+  --brand-primary: #172554;
+  --brand-primary-hover: #1e3a8a;
+  --brand-primary-active: #0f172a;
+  --brand-primary-soft: #eff6ff;
+  --brand-primary-border: #bfdbfe;
+  --brand-primary-ink: #172554;
+
+  --brand-secondary: #7C3AED;
+  --brand-secondary-hover: #6d28d9;
+  --brand-secondary-active: #5b21b6;
+  --brand-secondary-soft: #f5f3ff;
+  --brand-secondary-border: #ddd6fe;
+  --brand-secondary-ink: #5b21b6;
+
+  --brand-accent: #14B8A6;
+  --brand-accent-hover: #0d9488;
+  --brand-accent-active: #0f766e;
+  --brand-accent-soft: #f0fdfa;
+  --brand-accent-border: #99f6e4;
+  --brand-accent-ink: #0f766e;
+
+  --brand-tertiary: #F1F5F9;
+  --brand-tertiary-hover: #E2E8F0;
+  --brand-tertiary-active: #CBD5E1;
+  --brand-tertiary-border: #CBD5E1;
+  --brand-tertiary-ink: #334155;
+
+  /* Neutrals */
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F1F5F9;
+  --bg-tertiary: #E2E8F0;
+  --border-subtle: #E2E8F0;
+  --border-strong: #CBD5E1;
+  --text-strong: #0F172A;
+  --text-primary: #334155;
+  --text-secondary: #475569;
+  --text-muted: #64748B;
+  --text-inverse: #FFFFFF;
+
+  /* Semantic Roles */
+  --state-success: #16A34A;
+  --state-success-hover: #15803D;
+  --state-success-soft: #F0FDF4;
+  --state-success-border: #BBF7D0;
+  --state-success-ink: #166534;
+
+  --state-warning: #D97706;
+  --state-warning-hover: #B45309;
+  --state-warning-soft: #FFFBEB;
+  --state-warning-border: #FDE68A;
+  --state-warning-ink: #92400E;
+
+  --state-danger: #DC2626;
+  --state-danger-hover: #B91C1C;
+  --state-danger-soft: #FEF2F2;
+  --state-danger-border: #FECACA;
+  --state-danger-ink: #991B1B;
+
+  /* Typography */
+  --font-display-family: "Plus Jakarta Sans", "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif;
+  --font-body-family: "Inter", "Noto Sans Ethiopic", system-ui, -apple-system, sans-serif;
+  --font-mono-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Elevation & Radii */
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --shadow-xs: 0 1px 2px 0 rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 2px 6px -1px rgba(15, 23, 42, 0.06), 0 1px 3px -1px rgba(15, 23, 42, 0.04);
+  --shadow-modal: 0 20px 40px -12px rgba(15, 23, 42, 0.22), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
+  --ease-ui: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 @layer base {
+  html {
+    font-size: 16px;
+    -webkit-text-size-adjust: 100%;
+    scroll-behavior: smooth;
+  }
+
   body {
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-family: var(--font-body-family);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    line-height: 1.5;
+    overflow-x: clip;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: var(--font-display-family);
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--brand-secondary);
+    outline-offset: 2px;
   }
 }
 
-/* Custom scrollbar for admin panels and dense lists */
+.font-display {
+  font-family: var(--font-display-family);
+}
+
+.font-body {
+  font-family: var(--font-body-family);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clean minimal scrollbar for dense tables and drawers */
 .admin-scrollbar::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 .admin-scrollbar::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.04);
+  background: var(--bg-surface-subtle);
 }
 
 .admin-scrollbar::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.3);
+  background: #cbd5e1;
   border-radius: 9999px;
 }
 
 .admin-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.5);
+  background: #94a3b8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  main {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
 }

@@ -3,18 +3,18 @@ import { Trophy } from 'lucide-react';
 
 export const SplashScreen: React.FC = () => {
   return (
-    <div className="min-h-screen bg-gradient-to-tr from-slate-900 via-indigo-950 to-slate-900 flex flex-col items-center justify-center text-white select-none antialiased p-4">
-      <div className="w-20 h-20 rounded-3xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-2xl ring-4 ring-white/10 mb-5 animate-pulse">
-        <Trophy className="w-10 h-10" />
+    <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center text-[#334155] select-none antialiased p-6">
+      <div className="w-16 h-16 rounded-2xl bg-[#172554] shadow-[var(--shadow-sm)] flex items-center justify-center text-[#14B8A6] mb-5">
+        <Trophy className="w-8 h-8" aria-hidden="true" />
       </div>
-      <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white uppercase text-center">
-        10:20 BINGO
+      <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-[#0F172A] text-center">
+        MY Bingo
       </h1>
-      <p className="text-xs text-indigo-300 font-semibold uppercase tracking-widest mt-1">
-        Championship Tournament
+      <p className="text-xs sm:text-sm text-[#64748B] font-medium mt-1">
+        75-Ball Championship Platform
       </p>
-      <div className="w-32 h-1 bg-white/10 rounded-full mt-6 overflow-hidden">
-        <div className="w-1/2 h-full bg-gradient-to-r from-blue-500 to-indigo-500 rounded-full animate-[shimmer_1.5s_infinite]"></div>
+      <div className="w-40 h-1.5 bg-[#E2E8F0] rounded-full mt-6 overflow-hidden">
+        <div className="w-2/3 h-full bg-[#7C3AED] rounded-full" />
       </div>
     </div>
   );

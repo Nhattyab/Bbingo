@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { X, Play, Pause, RotateCcw, Radio, Shield, CheckCircle2 } from 'lucide-react';
-import { GameSession, WinningPattern } from '../types/bingo';
+import { Play, Radio, Shield, Lock, Unlock, ShieldAlert } from 'lucide-react';
+import { GameSession } from '../types/bingo';
 import { WINNING_RULE_LABELS } from '../utils/bingoRules';
+import { Badge, Button, Card, Dialog, DialogBody, Input } from './ui';
 
 interface HostControlsModalProps {
   isOpen: boolean;
@@ -25,129 +26,139 @@ export const HostControlsModal: React.FC<HostControlsModalProps> = ({
   onCallNextNumber,
   onToggleAutoCall,
   onToggleRegistration,
-  onSaveSetup,
-  onResetGame,
   onBlockCard,
-  onCancelGame,
 }) => {
   const [manualCardId, setManualCardId] = useState('');
-  const [blockReason, setBlockReason] = useState('Administrative action');
+  const [blockReason] = useState('Administrative action');
 
   if (!isOpen || !game) return null;
 
+  const isRunning = game.status === 'in_progress' || game.status === 'running';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="fixed inset-0" onClick={onClose} />
-
-      <div className="relative w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden z-10 max-h-[85vh] flex flex-col animate-in zoom-in-95 duration-200">
-        <div className="p-4 bg-amber-600 text-white flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center text-white">
-              <Shield className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="font-bold text-sm">Host Quick Controls</h3>
-              <p className="text-[11px] text-amber-100">Live game status: {game.status}</p>
-            </div>
+    <Dialog
+      isOpen={isOpen}
+      onClose={onClose}
+      size="md"
+      title="Host Quick Controls"
+      subtitle={`Rule: ${
+        game.activeWinningRule === 'not_set'
+          ? 'Not Set'
+          : WINNING_RULE_LABELS[game.activeWinningRule] || game.activeWinningRule
+      }`}
+      headerIcon={<Shield className="w-4 h-4" />}
+    >
+      <DialogBody className="text-xs text-[#525250]">
+        {/* Status Strip */}
+        <Card padding="sm" className="bg-[#fafafa] flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[11px] text-[#737370]">Live Game Status</div>
+            <div className="font-mono font-bold text-[#171717] text-xs mt-0.5">{game.gameCode}</div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+          <Badge variant={isRunning ? 'success' : 'neutral'} className="capitalize">
+            {game.status.replace(/_/g, ' ')}
+          </Badge>
+        </Card>
+
+        {/* Quick Actions */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <Button
+            variant="success"
+            size="md"
+            fullWidth
+            onClick={() => {
+              onStartGame();
+              onClose();
+            }}
+            leftIcon={<Play className="w-4 h-4 fill-current" />}
           >
-            <X className="w-4 h-4" />
-          </button>
+            Start Game (15s)
+          </Button>
+
+          <Button
+            variant="primary"
+            size="md"
+            fullWidth
+            disabled={!isRunning}
+            onClick={onCallNextNumber}
+            leftIcon={<Radio className="w-4 h-4" />}
+          >
+            Call 1 Number
+          </Button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto flex-1 text-xs text-slate-700">
-          {/* Quick Actions */}
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
+        {/* Auto Caller */}
+        <Card padding="sm" className="bg-[#fafafa] flex items-center justify-between gap-3">
+          <div>
+            <div className="font-display font-bold text-[#171717] text-xs">Auto Caller</div>
+            <div className="text-[11px] text-[#737370] font-mono tabular-nums">
+              Interval: {game.autoCallIntervalSeconds || 7}s
+            </div>
+          </div>
+          <Button
+            variant={game.autoCallActive ? 'danger' : 'success'}
+            size="sm"
+            onClick={() => onToggleAutoCall(!game.autoCallActive)}
+          >
+            {game.autoCallActive ? 'Stop Auto' : 'Start Auto'}
+          </Button>
+        </Card>
+
+        {/* Card Registration Toggle */}
+        <Card padding="sm" className="bg-[#fafafa] flex items-center justify-between gap-3">
+          <div>
+            <div className="font-display font-bold text-[#171717] text-xs">Card Registration</div>
+            <div className="text-[11px] text-[#737370]">
+              {game.registrationOpen ? 'Open for players' : 'Closed'}
+            </div>
+          </div>
+          <Button
+            variant={game.registrationOpen ? 'warning' : 'outline'}
+            size="sm"
+            onClick={() => onToggleRegistration(!game.registrationOpen)}
+            leftIcon={
+              game.registrationOpen ? (
+                <Lock className="w-3.5 h-3.5" />
+              ) : (
+                <Unlock className="w-3.5 h-3.5" />
+              )
+            }
+          >
+            {game.registrationOpen ? 'Close Registration' : 'Open Registration'}
+          </Button>
+        </Card>
+
+        {/* Block Card Form */}
+        <Card padding="sm" className="bg-[#fef2f2] border-[#fecaca] space-y-2.5">
+          <div className="flex items-center gap-1.5 font-display font-bold text-[#991b1b] text-xs">
+            <ShieldAlert className="w-4 h-4 text-[#dc2626]" />
+            <span>Block A Card</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              type="text"
+              tabular
+              placeholder="Card ID (e.g. CARD-1024-1)"
+              value={manualCardId}
+              onChange={(e) => setManualCardId(e.target.value)}
+              containerClassName="flex-1"
+            />
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={!manualCardId.trim()}
               onClick={() => {
-                onStartGame();
-                onClose();
+                if (manualCardId.trim()) {
+                  onBlockCard(manualCardId.trim(), blockReason);
+                  setManualCardId('');
+                }
               }}
-              className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Start Game (15s)</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onCallNextNumber}
-              disabled={game.status !== 'in_progress' && game.status !== 'running'}
-              className="py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-            >
-              <Radio className="w-4 h-4" />
-              <span>Call 1 Number</span>
-            </button>
+              Block
+            </Button>
           </div>
-
-          {/* Auto Caller */}
-          <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-200">
-            <div>
-              <span className="font-bold text-slate-900 block text-xs">Auto Caller</span>
-              <span className="text-[11px] text-slate-500">Interval: {game.autoCallIntervalSeconds || 7}s</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => onToggleAutoCall(!game.autoCallActive)}
-              className={`px-3 py-1.5 rounded-xl font-bold text-xs transition cursor-pointer ${
-                game.autoCallActive
-                  ? 'bg-rose-600 text-white shadow-2xs'
-                  : 'bg-emerald-600 text-white shadow-2xs'
-              }`}
-            >
-              {game.autoCallActive ? 'Stop Auto' : 'Start Auto'}
-            </button>
-          </div>
-
-          {/* Card Registration Toggle */}
-          <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-200">
-            <div>
-              <span className="font-bold text-slate-900 block text-xs">Card Registration</span>
-              <span className="text-[11px] text-slate-500">
-                {game.registrationOpen ? 'Open for players' : 'Closed'}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => onToggleRegistration(!game.registrationOpen)}
-              className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-xs rounded-xl transition cursor-pointer"
-            >
-              {game.registrationOpen ? 'Close Registration' : 'Open Registration'}
-            </button>
-          </div>
-
-          {/* Block Card Form */}
-          <div className="p-3 bg-rose-50/70 rounded-xl border border-rose-200 space-y-2">
-            <span className="font-bold text-rose-900 block text-xs">Block A Card</span>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                placeholder="Card ID (e.g. CARD-1024-1)"
-                value={manualCardId}
-                onChange={(e) => setManualCardId(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-white border border-rose-200 rounded-lg text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  if (manualCardId.trim()) {
-                    onBlockCard(manualCardId.trim(), blockReason);
-                    setManualCardId('');
-                  }
-                }}
-                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-lg transition cursor-pointer"
-              >
-                Block
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
+        </Card>
+      </DialogBody>
+    </Dialog>
   );
 };

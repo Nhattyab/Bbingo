@@ -20,7 +20,10 @@ import {
   CheckCircle2,
   LogOut,
   UserCog,
-  DollarSign,
+  Landmark,
+  Wallet,
+  Bell,
+  X,
 } from 'lucide-react';
 import {
   GameSession,
@@ -34,7 +37,6 @@ import {
   AdminNavigationTab,
 } from '../../types/bingo';
 import { OverviewTab } from './OverviewTab';
-import { FinancialTab } from './FinancialTab';
 import { GameSetupTab } from './GameSetupTab';
 import { LiveGameControlTab } from './LiveGameControlTab';
 import { UserManagementTab } from './UserManagementTab';
@@ -43,12 +45,18 @@ import { ClaimsMonitoringTab } from './ClaimsMonitoringTab';
 import { WinnersResultsTab } from './WinnersResultsTab';
 import { GameHistoryTab } from './GameHistoryTab';
 import { SettingsPermissionsTab } from './SettingsPermissionsTab';
+import { PaymentSettingsTab } from './PaymentSettingsTab';
+import { WalletManagementTab, type WalletAdminSubTab } from './WalletManagementTab';
+import { AdminNotificationsSection } from './wallet/AdminNotificationsSection';
 import { AuditLogsTab } from './AuditLogsTab';
 import { CardInspectModal } from './CardInspectModal';
 import { BlockCardModal } from './BlockCardModal';
 import { GameRecapModal } from './GameRecapModal';
 import { CertificateExportModal } from './CertificateExportModal';
 import { WinnerCardModal } from '../WinnerCardModal';
+import type { FinancialNotification, NotificationListResponse } from '../../types/wallet';
+import { authFetch, getAuthToken, isTransientNetworkError } from '../../utils/apiClient';
+import { Badge, Button, Dialog, NavItem } from '../ui';
 
 interface AdminDashboardProps {
   currentUser: User | null;
@@ -56,7 +64,6 @@ interface AdminDashboardProps {
   countdownSeconds: number;
   claimWindowSeconds: number;
   onReturnToPlayerApp: () => void;
-  onSwitchUser: (userId: string) => void;
   onRefreshGame: () => void;
   onLogout?: () => void;
 }
@@ -67,7 +74,6 @@ export function AdminDashboard({
   countdownSeconds,
   claimWindowSeconds,
   onReturnToPlayerApp,
-  onSwitchUser,
   onRefreshGame,
   onLogout,
 }: AdminDashboardProps) {
@@ -75,6 +81,11 @@ export function AdminDashboard({
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [serviceActionLoading, setServiceActionLoading] = useState(false);
+  const [actionBanner, setActionBanner] = useState<{ text: string; type: 'error' | 'success' } | null>(null);
+
+  const showActionBanner = (text: string, type: 'error' | 'success' = 'error') => {
+    setActionBanner({ text, type });
+  };
 
   // Data Collections for Admin
   const [cards, setCards] = useState<
@@ -122,18 +133,77 @@ export function AdminDashboard({
   const [certWinner, setCertWinner] = useState<Winner | null>(null);
   const [inspectingWinner, setInspectingWinner] = useState<Winner | null>(null);
 
+  // Admin Financial Notifications (strictly admin role)
+  const [adminAlerts, setAdminAlerts] = useState<FinancialNotification[]>([]);
+  const [adminAlertsUnreadCount, setAdminAlertsUnreadCount] = useState<number>(0);
+  const [adminAlertsLoading, setAdminAlertsLoading] = useState<boolean>(false);
+  const [isAdminAlertsModalOpen, setIsAdminAlertsModalOpen] = useState<boolean>(false);
+  const [walletRequestedSubTab, setWalletRequestedSubTab] = useState<WalletAdminSubTab | null>(null);
+
+  const isAdminUser = currentUser?.role === 'admin';
+
+  const fetchAdminNotifications = async () => {
+    if (!currentUser?.id || !isAdminUser || !getAuthToken()) return;
+    setAdminAlertsLoading(true);
+    try {
+      const res = await authFetch('/api/admin/notifications?limit=100');
+      if (res.ok) {
+        const data: NotificationListResponse = await res.json();
+        setAdminAlerts(Array.isArray(data.notifications) ? data.notifications : []);
+        setAdminAlertsUnreadCount(Number(data.unreadCount ?? 0));
+      }
+    } catch {
+      // Ignore transient poll errors
+    } finally {
+      setAdminAlertsLoading(false);
+    }
+  };
+
+  const handleMarkAdminAlertRead = async (notificationId: string) => {
+    if (!currentUser?.id || !isAdminUser) return;
+    try {
+      const res = await authFetch(`/api/admin/notifications/${encodeURIComponent(notificationId)}/read`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAdminAlerts((prev) =>
+          prev.map((a) =>
+            a.id === notificationId ? { ...a, isRead: true, readAt: data.notification?.readAt || Date.now() } : a
+          )
+        );
+        if (typeof data.unreadCount === 'number') {
+          setAdminAlertsUnreadCount(data.unreadCount);
+        }
+      }
+    } catch {}
+  };
+
+  const handleMarkAllAdminAlertsRead = async () => {
+    if (!currentUser?.id || !isAdminUser) return;
+    try {
+      const res = await authFetch('/api/admin/notifications/read-all', {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const now = Date.now();
+        setAdminAlerts((prev) => prev.map((a) => ({ ...a, isRead: true, readAt: a.readAt ?? now })));
+        setAdminAlertsUnreadCount(0);
+      }
+    } catch {}
+  };
+
   // Fetch admin resources
   const fetchAllAdminData = async () => {
+    if (!currentUser?.id || !getAuthToken()) return;
     try {
-      const headers = { 'x-user-id': currentUser?.id || 'usr-host-1' };
-
       const [cardsRes, playersRes, claimsRes, logsRes, histRes, settingsRes] = await Promise.all([
-        fetch('/api/admin/cards', { headers }),
-        fetch('/api/admin/users', { headers }),
-        fetch('/api/admin/claims', { headers }),
-        fetch('/api/admin/audit-logs', { headers }),
-        fetch('/api/admin/history', { headers }),
-        fetch('/api/admin/settings', { headers }),
+        authFetch('/api/admin/cards'),
+        authFetch('/api/admin/users'),
+        authFetch('/api/admin/claims'),
+        authFetch('/api/admin/audit-logs'),
+        authFetch('/api/admin/history'),
+        authFetch('/api/admin/settings'),
       ]);
 
       if (cardsRes.ok) setCards(await cardsRes.json());
@@ -143,7 +213,9 @@ export function AdminDashboard({
       if (histRes.ok) setHistory(await histRes.json());
       if (settingsRes.ok) setSystemSettings(await settingsRes.json());
     } catch (err) {
-      console.error('Error fetching admin data:', err);
+      if (!isTransientNetworkError(err)) {
+        console.error('Error fetching admin data:', err);
+      }
     }
   };
 
@@ -153,17 +225,63 @@ export function AdminDashboard({
     return () => clearInterval(interval);
   }, [currentUser]);
 
+  // Real-time ticketed SSE + polling fallback for Admin Financial Alerts (strictly admin role)
+  useEffect(() => {
+    if (!currentUser?.id || !isAdminUser || !getAuthToken()) {
+      setAdminAlerts([]);
+      setAdminAlertsUnreadCount(0);
+      return;
+    }
+
+    void fetchAdminNotifications();
+    const poll = setInterval(() => {
+      void fetchAdminNotifications();
+    }, 12000);
+
+    let sse: EventSource | null = null;
+    let cancelled = false;
+
+    const connectAdminAlertsSse = async () => {
+      try {
+        const ticketRes = await authFetch('/api/auth/sse-ticket');
+        if (!ticketRes.ok || cancelled) return;
+        const ticketData = await ticketRes.json().catch(() => ({}));
+        if (!ticketData?.ticket || cancelled) return;
+
+        sse = new EventSource(`/api/game/events?ticket=${encodeURIComponent(ticketData.ticket)}`);
+        sse.addEventListener('ADMIN_FINANCIAL_ALERT', (e: MessageEvent) => {
+          try {
+            const alertData: FinancialNotification = JSON.parse(e.data);
+            if (!alertData || !alertData.id) return;
+            setAdminAlerts((prev) => {
+              if (prev.some((existing) => existing.id === alertData.id)) return prev;
+              setAdminAlertsUnreadCount((c) => c + (alertData.isRead ? 0 : 1));
+              return [alertData, ...prev].slice(0, 120);
+            });
+          } catch {}
+        });
+      } catch {}
+    };
+
+    void connectAdminAlertsSse();
+
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+      if (sse) sse.close();
+    };
+  }, [currentUser?.id, isAdminUser]);
+
   // REQUIREMENT 7: Global Stop Bingo Action (Header Big Button)
   const handleStopBingoService = async () => {
     setServiceActionLoading(true);
     try {
       const headers = {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       };
       await Promise.all([
-        fetch('/api/admin/service/stop', { method: 'POST', headers }),
-        fetch('/api/game/stop', { method: 'POST', headers }),
+        authFetch('/api/admin/service/stop', { method: 'POST', headers }),
+        authFetch('/api/game/stop', { method: 'POST', headers }),
       ]);
       onRefreshGame();
       fetchAllAdminData();
@@ -178,20 +296,23 @@ export function AdminDashboard({
   const handleStartBingoService = async () => {
     setServiceActionLoading(true);
     try {
-      const res = await fetch('/api/admin/service/start', {
+      const res = await authFetch('/api/admin/service/start', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         setActiveTab('setup');
         onRefreshGame();
         fetchAllAdminData();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to resume Bingo service.');
       }
     } catch (err) {
       console.error('Failed to start service:', err);
+      showActionBanner('Network failure starting Bingo service.');
     } finally {
       setServiceActionLoading(false);
     }
@@ -200,75 +321,71 @@ export function AdminDashboard({
   // Standard Game Lifecycle Handlers
   const handleStartGame = async () => {
     try {
-      const res = await fetch('/api/game/start', {
+      const res = await authFetch('/api/game/start', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
-        body: JSON.stringify({ userId: currentUser?.id, forceRestart: true }),
+        body: JSON.stringify({ forceRestart: true }),
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to start game.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to start game.');
       }
     } catch {
-      alert('Network failure starting game.');
+      showActionBanner('Network failure starting game.');
     }
   };
 
   const handlePauseGame = async () => {
     try {
-      const res = await fetch('/api/game/pause', {
+      const res = await authFetch('/api/game/pause', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to pause game.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to pause game.');
       }
     } catch {
-      alert('Network failure pausing game.');
+      showActionBanner('Network failure pausing game.');
     }
   };
 
   const handleResumeGame = async () => {
     try {
-      const res = await fetch('/api/game/resume', {
+      const res = await authFetch('/api/game/resume', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to resume game.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to resume game.');
       }
     } catch {
-      alert('Network failure resuming game.');
+      showActionBanner('Network failure resuming game.');
     }
   };
 
   const handleCallNumber = async (num?: number) => {
     try {
-      const res = await fetch('/api/game/call-number', {
+      const res = await authFetch('/api/game/call-number', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
         body: JSON.stringify({ number: num }),
       });
@@ -276,21 +393,20 @@ export function AdminDashboard({
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to call number.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to call number.');
       }
     } catch {
-      alert('Network error calling number.');
+      showActionBanner('Network error calling number.');
     }
   };
 
   const handleToggleAutoCall = async (active: boolean) => {
     try {
-      const res = await fetch('/api/game/auto-call', {
+      const res = await authFetch('/api/game/auto-call', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
         body: JSON.stringify({ active, intervalSeconds: game?.autoCallIntervalSeconds || 7 }),
       });
@@ -298,24 +414,23 @@ export function AdminDashboard({
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to toggle auto caller.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to toggle auto caller.');
       }
     } catch {
-      alert('Failed to toggle auto caller.');
+      showActionBanner('Failed to toggle auto caller.');
     }
   };
 
   const handleOpenRegistration = async () => {
-    const res = await fetch('/api/game/registration/open', {
+    const res = await authFetch('/api/game/registration/open', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to open registration.');
     }
     onRefreshGame();
@@ -323,15 +438,14 @@ export function AdminDashboard({
   };
 
   const handleCloseRegistration = async () => {
-    const res = await fetch('/api/game/registration/close', {
+    const res = await authFetch('/api/game/registration/close', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to close registration.');
     }
     onRefreshGame();
@@ -340,22 +454,21 @@ export function AdminDashboard({
 
   const handleStopGameRound = async () => {
     try {
-      const res = await fetch('/api/game/stop', {
+      const res = await authFetch('/api/game/stop', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to stop game round.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to stop game round.');
       }
     } catch {
-      alert('Network failure stopping game round.');
+      showActionBanner('Network failure stopping game round.');
     }
   };
 
@@ -369,36 +482,34 @@ export function AdminDashboard({
 
   const handleCancelGame = async () => {
     try {
-      const res = await fetch('/api/game/cancel', {
+      const res = await authFetch('/api/game/cancel', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to cancel game.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to cancel game.');
       }
     } catch {
-      alert('Failed to cancel game.');
+      showActionBanner('Failed to cancel game.');
     }
   };
 
   const handleResetGame = async (config?: any) => {
-    const res = await fetch('/api/game/reset', {
+    const res = await authFetch('/api/game/reset', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify(config || {}),
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to reset game.');
     }
     onRefreshGame();
@@ -406,16 +517,15 @@ export function AdminDashboard({
   };
 
   const handleSaveSetup = async (params: any) => {
-    const res = await fetch('/api/game/setup', {
+    const res = await authFetch('/api/game/setup', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify(params),
     });
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Failed to save setup.');
     }
     onRefreshGame();
@@ -423,11 +533,10 @@ export function AdminDashboard({
   };
 
   const handleBlockCard = async (cardId: string, reason: string) => {
-    const res = await fetch('/api/game/block-card', {
+    const res = await authFetch('/api/game/block-card', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify({ cardId, reason }),
     });
@@ -438,11 +547,10 @@ export function AdminDashboard({
   };
 
   const handleUnblockCard = async (cardId: string) => {
-    const res = await fetch('/api/game/unblock-card', {
+    const res = await authFetch('/api/game/unblock-card', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify({ cardId }),
     });
@@ -454,11 +562,10 @@ export function AdminDashboard({
 
   const handleApproveClaim = async (claimId: string) => {
     try {
-      const res = await fetch('/api/admin/claims/approve', {
+      const res = await authFetch('/api/admin/claims/approve', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
         body: JSON.stringify({ claimId }),
       });
@@ -466,21 +573,20 @@ export function AdminDashboard({
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to approve claim.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to approve claim.');
       }
     } catch {
-      alert('Network failure approving claim.');
+      showActionBanner('Network failure approving claim.');
     }
   };
 
   const handleRejectClaim = async (claimId: string, reason: string, blockCard?: boolean) => {
     try {
-      const res = await fetch('/api/admin/claims/reject', {
+      const res = await authFetch('/api/admin/claims/reject', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
         body: JSON.stringify({ claimId, reason, blockCard }),
       });
@@ -488,21 +594,20 @@ export function AdminDashboard({
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to reject claim.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to reject claim.');
       }
     } catch {
-      alert('Network failure rejecting claim.');
+      showActionBanner('Network failure rejecting claim.');
     }
   };
 
   const handleConfirmWinner = async (claimId: string) => {
     try {
-      const res = await fetch('/api/admin/claims/confirm-winner', {
+      const res = await authFetch('/api/admin/claims/confirm-winner', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
         body: JSON.stringify({ claimId }),
       });
@@ -510,41 +615,39 @@ export function AdminDashboard({
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to confirm winner.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to confirm winner.');
       }
     } catch {
-      alert('Network failure confirming winner.');
+      showActionBanner('Network failure confirming winner.');
     }
   };
 
   const handleFinalizeGame = async () => {
     try {
-      const res = await fetch('/api/admin/game/finalize-winners', {
+      const res = await authFetch('/api/admin/game/finalize-winners', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-id': currentUser?.id || 'usr-host-1',
         },
       });
       if (res.ok) {
         onRefreshGame();
         fetchAllAdminData();
       } else {
-        const err = await res.json();
-        alert(err.error || 'Failed to finalize game.');
+        const err = await res.json().catch(() => ({}));
+        showActionBanner(err.error || 'Failed to finalize game.');
       }
     } catch {
-      alert('Network failure finalizing game.');
+      showActionBanner('Network failure finalizing game.');
     }
   };
 
   const handleResolveClaim = async (claimId: string, action: 'confirm' | 'reject' | 'approve', reason?: string, blockCard?: boolean) => {
-    const res = await fetch('/api/admin/claims/resolve', {
+    const res = await authFetch('/api/admin/claims/resolve', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify({ claimId, action, reason, blockCard }),
     });
@@ -555,11 +658,10 @@ export function AdminDashboard({
   };
 
   const handleUpdateSettings = async (newSettings: Partial<SystemSettings>) => {
-    const res = await fetch('/api/admin/settings', {
+    const res = await authFetch('/api/admin/settings', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-user-id': currentUser?.id || 'usr-host-1',
       },
       body: JSON.stringify(newSettings),
     });
@@ -600,28 +702,37 @@ export function AdminDashboard({
   ];
 
   const adminNavItems = [
-    ...(currentUser?.role === 'admin'
-      ? [{ id: 'financial', label: 'Wallet & Payments', icon: DollarSign }]
-      : []),
     { id: 'users', label: 'User Management', icon: UserCog, badge: players.length },
+    ...(currentUser?.role === 'admin'
+      ? [
+          {
+            id: 'wallet',
+            label: 'Wallet Management',
+            icon: Wallet,
+            badge: adminAlertsUnreadCount > 0 ? adminAlertsUnreadCount : undefined,
+            isAlertBadge: adminAlertsUnreadCount > 0,
+          },
+          { id: 'payment-settings', label: 'Payment Settings', icon: Landmark },
+        ]
+      : []),
     { id: 'settings', label: 'Settings & Host Permissions', icon: Shield },
     { id: 'audit-logs', label: 'Audit Logs', icon: FileText },
   ];
 
   const renderNavContent = () => (
-    <div className="flex flex-col h-full bg-[#14213D] text-slate-300">
+    <div className="flex flex-col h-full bg-[#171717] text-neutral-300">
       {/* Brand Header */}
-      <div className="p-4 border-b border-slate-700/60 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 text-white flex items-center justify-center font-black text-lg shadow-xs">
+      <div className="h-16 px-4 border-b border-neutral-800 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-[#8a6e0b] text-white flex items-center justify-center font-display font-bold text-base shrink-0">
             B
           </div>
           {!isSidebarCollapsed && (
-            <div>
-              <h1 className="font-extrabold text-white text-sm tracking-tight leading-tight">
+            <div className="min-w-0">
+              <h1 className="font-display font-bold text-white text-sm tracking-tight leading-tight truncate">
                 10:20 BINGO
               </h1>
-              <span className="text-[10px] text-blue-400 font-semibold tracking-wider uppercase block">
+              <span className="text-[11px] text-neutral-400 font-medium block truncate">
                 Control Panel
               </span>
             </div>
@@ -630,10 +741,10 @@ export function AdminDashboard({
       </div>
 
       {/* Navigation List */}
-      <div className="flex-1 overflow-y-auto admin-scrollbar p-3 space-y-6">
+      <div className="flex-1 overflow-y-auto admin-scrollbar p-3 space-y-5">
         <div>
           {!isSidebarCollapsed && (
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-3 mb-2 block">
+            <span className="text-[11px] font-display font-semibold text-neutral-400 px-3 mb-1.5 block">
               Operations
             </span>
           )}
@@ -642,41 +753,39 @@ export function AdminDashboard({
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
-                <button
+                <NavItem
                   key={item.id}
+                  surface="dark"
+                  active={isActive}
+                  collapsed={isSidebarCollapsed}
+                  icon={<Icon className="w-4 h-4" />}
+                  title={item.label}
                   onClick={() => {
                     setActiveTab(item.id as AdminNavigationTab);
                     setIsMobileSidebarOpen(false);
                   }}
-                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                    isActive
-                      ? 'bg-blue-600 text-white font-semibold shadow-xs'
-                      : 'hover:bg-slate-800 text-slate-300'
-                  }`}
-                  title={item.label}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    {!isSidebarCollapsed && <span className="truncate">{item.label}</span>}
-                  </div>
-                  {!isSidebarCollapsed && (
-                    <div className="flex items-center gap-1.5">
+                  trailing={
+                    <span className="flex items-center gap-1.5">
                       {item.isLive && (
-                        <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse" />
-                      )}
-                      {item.alertBadge !== undefined && item.alertBadge > 0 && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white font-bold text-[10px]">
-                          {item.alertBadge}
+                        <span className="text-[10px] font-mono font-semibold text-emerald-400">
+                          LIVE
                         </span>
                       )}
+                      {item.alertBadge !== undefined && item.alertBadge > 0 && (
+                        <Badge variant="warning" size="sm">
+                          {item.alertBadge}
+                        </Badge>
+                      )}
                       {item.badge !== undefined && item.badge > 0 && (
-                        <span className="px-1.5 py-0.2 rounded-full bg-slate-700 text-slate-300 font-bold text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 font-mono font-semibold text-[11px] tabular-nums">
                           {item.badge}
                         </span>
                       )}
-                    </div>
-                  )}
-                </button>
+                    </span>
+                  }
+                >
+                  {item.label}
+                </NavItem>
               );
             })}
           </nav>
@@ -684,7 +793,7 @@ export function AdminDashboard({
 
         <div>
           {!isSidebarCollapsed && (
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider px-3 mb-2 block">
+            <span className="text-[11px] font-display font-semibold text-neutral-400 px-3 mb-1.5 block">
               Administration
             </span>
           )}
@@ -693,29 +802,33 @@ export function AdminDashboard({
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
-                <button
+                <NavItem
                   key={item.id}
+                  surface="dark"
+                  active={isActive}
+                  collapsed={isSidebarCollapsed}
+                  icon={<Icon className="w-4 h-4" />}
+                  title={item.label}
                   onClick={() => {
                     setActiveTab(item.id as AdminNavigationTab);
                     setIsMobileSidebarOpen(false);
                   }}
-                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                    isActive
-                      ? 'bg-blue-600 text-white font-semibold shadow-xs'
-                      : 'hover:bg-slate-800 text-slate-300'
-                  }`}
-                  title={item.label}
+                  trailing={
+                    item.badge !== undefined && item.badge > 0 ? (
+                      (item as any).isAlertBadge ? (
+                        <Badge variant="secondary" size="sm">
+                          {item.badge}
+                        </Badge>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 font-mono font-semibold text-[11px] tabular-nums">
+                          {item.badge}
+                        </span>
+                      )
+                    ) : undefined
+                  }
                 >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    {!isSidebarCollapsed && <span className="truncate">{item.label}</span>}
-                  </div>
-                  {!isSidebarCollapsed && item.badge !== undefined && item.badge > 0 && (
-                    <span className="px-1.5 py-0.2 rounded-full bg-slate-700 text-slate-300 font-bold text-[10px]">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
+                  {item.label}
+                </NavItem>
               );
             })}
           </nav>
@@ -723,38 +836,43 @@ export function AdminDashboard({
       </div>
 
       {/* Switch to Player App and Logout Buttons */}
-      <div className="p-3 border-t border-slate-700/60 space-y-2">
-        <button
+      <div className="p-3 border-t border-neutral-800 space-y-2">
+        <Button
+          variant="neutral"
+          size="sm"
+          fullWidth
           onClick={onReturnToPlayerApp}
-          className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold transition cursor-pointer"
+          leftIcon={<ExternalLink className="w-3.5 h-3.5" />}
+          className="bg-neutral-800 border-neutral-700 text-white hover:bg-neutral-700"
         >
-          <ExternalLink className="w-3.5 h-3.5" />
-          {!isSidebarCollapsed && <span>View Player App</span>}
-        </button>
+          {!isSidebarCollapsed ? 'View Player App' : undefined}
+        </Button>
         {onLogout && (
-          <button
+          <Button
+            variant="danger"
+            size="sm"
+            fullWidth
             onClick={onLogout}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 border border-rose-800/50 rounded-lg text-xs font-semibold transition cursor-pointer"
+            leftIcon={<LogOut className="w-3.5 h-3.5" />}
             title="Sign out of administrative account"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            {!isSidebarCollapsed && <span>Sign Out</span>}
-          </button>
+            {!isSidebarCollapsed ? 'Sign Out' : undefined}
+          </Button>
         )}
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-screen bg-[#F5F7FB] flex flex-col antialiased text-[#1E293B]">
+    <div className="min-h-screen bg-[var(--bg-canvas)] flex flex-col antialiased text-[var(--text-primary)]">
       {/* Mobile Sidebar Overlay */}
       {isMobileSidebarOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs"
+            className="fixed inset-0 bg-[#171717]/55 backdrop-blur-[2px]"
             onClick={() => setIsMobileSidebarOpen(false)}
           />
-          <div className="relative w-64 max-w-xs h-full z-10 shadow-2xl">
+          <div className="relative w-64 max-w-xs h-full z-10 shadow-[var(--shadow-modal)]">
             {renderNavContent()}
           </div>
         </div>
@@ -763,7 +881,7 @@ export function AdminDashboard({
       <div className="flex flex-1 overflow-hidden">
         {/* Desktop Collapsible Sidebar */}
         <aside
-          className={`hidden lg:flex flex-col shrink-0 transition-all duration-200 border-r border-slate-700/40 z-20 ${
+          className={`hidden lg:flex flex-col shrink-0 transition-all duration-150 border-r border-neutral-800 z-20 ${
             isSidebarCollapsed ? 'w-16' : 'w-64'
           }`}
         >
@@ -773,111 +891,162 @@ export function AdminDashboard({
         {/* Main Content Area */}
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
           {/* Top Navigation Bar with Global Start/Stop Bingo Controls */}
-          <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 z-10 shrink-0">
-            {/* Left: Mobile Toggle & Breadcrumbs */}
-            <div className="flex items-center gap-3">
+          <header className="h-14 sm:h-16 bg-white border-b border-[#e5e5e3] px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 z-10 shrink-0 min-w-0">
+            {/* Left: Mobile Toggle & Active Page Title / Breadcrumbs */}
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
               <button
+                type="button"
                 onClick={() => setIsMobileSidebarOpen(true)}
-                className="lg:hidden p-2 text-slate-600 hover:text-slate-900 rounded-lg cursor-pointer"
+                aria-label="Open admin menu"
+                className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center text-[#525250] hover:text-[#171717] hover:bg-[#ededed] rounded-lg cursor-pointer shrink-0 touch-manipulation"
               >
                 <Menu className="w-5 h-5" />
               </button>
 
               <button
+                type="button"
                 onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
-                className="hidden lg:flex p-1.5 text-slate-500 hover:text-slate-800 rounded-lg hover:bg-slate-100 transition cursor-pointer"
+                aria-label={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="hidden lg:flex p-1.5 text-[#525250] hover:text-[#171717] rounded-lg hover:bg-[#ededed] transition-colors cursor-pointer shrink-0"
                 title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               >
                 {isSidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
               </button>
 
-              <div className="hidden sm:flex items-center gap-2 text-xs">
-                <span className="text-slate-400">Admin Console</span>
-                <span className="text-slate-300">/</span>
-                <span className="font-semibold text-slate-800 capitalize">
+              <span className="sm:hidden font-display font-bold text-xs text-[#171717] truncate capitalize">
+                {activeTab.replace(/-/g, ' ')}
+              </span>
+
+              <div className="hidden sm:flex items-center gap-2 text-xs whitespace-nowrap min-w-0">
+                <span className="text-[#737370]">Admin Console</span>
+                <span className="text-[#d1d1ce]">/</span>
+                <span className="font-display font-semibold text-[#171717] capitalize truncate">
                   {activeTab.replace(/-/g, ' ')}
                 </span>
               </div>
             </div>
 
-            {/* Center: REQUIREMENT 7 Global Start / Stop Bingo Controls */}
-            <div className="flex items-center gap-2 sm:gap-3">
+            {/* Right: Service Toggle, Status, Alerts, Return to Player App & Sign Out */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {isSuspended ? (
-                <button
-                  type="button"
-                  disabled={serviceActionLoading}
+                <Button
+                  variant="success"
+                  size="xs"
+                  loading={serviceActionLoading}
                   onClick={handleStartBingoService}
-                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-sm flex items-center gap-1.5 transition cursor-pointer"
+                  leftIcon={<Power className="w-3.5 h-3.5" />}
                   title="Restore Bingo platform services"
+                  className="min-h-[36px] sm:min-h-[34px] sm:px-3 sm:text-xs"
                 >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>START BINGO</span>
-                </button>
+                  <span className="sm:hidden">Start</span>
+                  <span className="hidden sm:inline">Start Bingo</span>
+                </Button>
               ) : (
+                <Button
+                  variant="danger"
+                  size="xs"
+                  loading={serviceActionLoading}
+                  onClick={handleStopBingoService}
+                  leftIcon={<Power className="w-3.5 h-3.5" />}
+                  title="Suspend Bingo platform activities"
+                  className="min-h-[36px] sm:min-h-[34px] sm:px-3 sm:text-xs"
+                >
+                  <span className="sm:hidden">Stop</span>
+                  <span className="hidden sm:inline">Stop Bingo</span>
+                </Button>
+              )}
+
+              <Badge
+                variant={isSuspended ? 'danger' : game?.status === 'in_progress' ? 'success' : 'neutral'}
+                size="md"
+                className="hidden lg:inline-flex capitalize"
+              >
+                {isSuspended ? 'Service Suspended' : game?.status?.replace(/_/g, ' ') || 'Ready'}
+              </Badge>
+
+              {isAdminUser && (
                 <button
                   type="button"
-                  disabled={serviceActionLoading}
-                  onClick={handleStopBingoService}
-                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-sm flex items-center gap-1.5 transition cursor-pointer"
-                  title="Suspend Bingo platform activities"
+                  onClick={() => {
+                    setIsAdminAlertsModalOpen(true);
+                    void fetchAdminNotifications();
+                  }}
+                  title="Financial Alerts & Admin Notifications"
+                  aria-label="Financial Alerts"
+                  className="relative min-h-[36px] sm:min-h-[34px] min-w-[36px] px-2 sm:px-3 rounded-lg bg-[#ededed] hover:bg-[#e5e5e3] border border-[#d1d1ce] text-[#171717] text-xs font-display font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 touch-manipulation"
                 >
-                  <Power className="w-3.5 h-3.5" />
-                  <span>STOP BINGO</span>
+                  <Bell className="w-4 h-4 text-[#525250] shrink-0" />
+                  <span className="hidden md:inline">Alerts</span>
+                  {adminAlertsUnreadCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#ba2961] text-white text-[10px] font-mono font-bold tabular-nums inline-flex items-center justify-center">
+                      {adminAlertsUnreadCount > 99 ? '99+' : adminAlertsUnreadCount}
+                    </span>
+                  )}
                 </button>
               )}
 
-              {/* Status Pill */}
-              <div className="hidden md:flex items-center gap-2 px-3 py-1 bg-slate-50 border border-slate-200 rounded-full text-xs">
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    isSuspended
-                      ? 'bg-rose-500 animate-pulse'
-                      : game?.status === 'in_progress'
-                      ? 'bg-green-500 animate-pulse'
-                      : 'bg-slate-400'
-                  }`}
-                />
-                <span className="font-semibold text-slate-800 uppercase tracking-wide text-[10px]">
-                  {isSuspended ? 'SERVICE SUSPENDED' : game?.status?.replace(/_/g, ' ') || 'READY'}
-                </span>
-              </div>
-            </div>
-
-            {/* Right: Switcher, Return to Player App & Sign Out */}
-            <div className="flex items-center gap-2">
-              <button
+              <Button
+                variant="primary"
+                size="xs"
                 onClick={onReturnToPlayerApp}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold shadow-xs transition cursor-pointer"
+                aria-label="View Player App"
+                title="View Player App"
+                leftIcon={<ExternalLink className="w-3.5 h-3.5" />}
+                className="min-h-[36px] sm:min-h-[34px] !px-2.5 sm:!px-3 sm:text-xs"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Player View</span>
-              </button>
+                <span className="hidden md:inline">Player View</span>
+              </Button>
+
               {onLogout && (
-                <button
+                <Button
+                  variant="outline"
+                  size="xs"
                   onClick={onLogout}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold shadow-xs transition cursor-pointer"
+                  leftIcon={<LogOut className="w-3.5 h-3.5 text-[#dc2626]" />}
+                  aria-label="Sign Out"
                   title="Sign out of administrative account"
+                  className="hidden sm:inline-flex min-h-[34px] sm:px-3 sm:text-xs text-[#991b1b] border-[#fecaca] bg-[#fef2f2] hover:bg-[#fee2e2]"
                 >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Sign Out</span>
-                </button>
+                  <span className="hidden md:inline">Sign Out</span>
+                </Button>
               )}
             </div>
           </header>
 
           {/* Suspended Warning Banner */}
           {isSuspended && (
-            <div className="bg-rose-600 text-white px-4 py-2 text-xs font-bold flex items-center justify-between gap-2 shadow-xs">
+            <div className="bg-[#dc2626] text-white px-4 py-2 text-xs font-medium flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <AlertOctagon className="w-4 h-4 shrink-0" />
                 <span>Bingo Platform Suspended: No gameplay, registrations, or claims are currently permitted.</span>
               </div>
-              <button
-                type="button"
+              <Button
+                variant="outline"
+                size="xs"
                 onClick={handleStartBingoService}
-                className="px-2.5 py-0.5 bg-white text-rose-700 hover:bg-rose-50 rounded text-[11px] font-black cursor-pointer uppercase"
+                className="bg-white text-[#991b1b] border-transparent hover:bg-[#fef2f2]"
               >
                 Resume Service
+              </Button>
+            </div>
+          )}
+
+          {actionBanner && (
+            <div
+              role="alert"
+              className={`px-4 py-2.5 text-xs font-medium flex items-center justify-between gap-2 border-b ${
+                actionBanner.type === 'error'
+                  ? 'bg-[#fef2f2] border-[#fecaca] text-[#991b1b]'
+                  : 'bg-[#f0fdf4] border-[#bbf7d0] text-[#166534]'
+              }`}
+            >
+              <span>{actionBanner.text}</span>
+              <button
+                type="button"
+                onClick={() => setActionBanner(null)}
+                className="px-2 py-0.5 rounded hover:bg-black/5 cursor-pointer font-semibold"
+              >
+                Dismiss
               </button>
             </div>
           )}
@@ -906,19 +1075,6 @@ export function AdminDashboard({
                 claimWindowSeconds={claimWindowSeconds}
               />
             )}
-
-            {activeTab === 'financial' &&
-              (currentUser?.role === 'admin' ? (
-                <FinancialTab currentAdminId={currentUser.id} />
-              ) : (
-                <div className="bg-white border border-rose-200 rounded-xl p-8 text-center max-w-md mx-auto mt-10">
-                  <Shield className="w-10 h-10 text-rose-500 mx-auto mb-3" />
-                  <h3 className="font-extrabold text-slate-900 text-sm mb-1">Administrator Access Required</h3>
-                  <p className="text-xs text-slate-500">
-                    Wallet &amp; Payments management is restricted to administrator accounts.
-                  </p>
-                </div>
-              ))}
 
             {activeTab === 'setup' && (
               <GameSetupTab
@@ -1000,6 +1156,29 @@ export function AdminDashboard({
               />
             )}
 
+            {activeTab === 'wallet' && currentUser?.role === 'admin' && (
+              <WalletManagementTab
+                currentUser={currentUser}
+                onRefreshParent={() => {
+                  fetchAllAdminData();
+                  onRefreshGame();
+                  void fetchAdminNotifications();
+                }}
+                adminNotifications={adminAlerts}
+                adminUnreadCount={adminAlertsUnreadCount}
+                adminNotificationsLoading={adminAlertsLoading}
+                onRefreshNotifications={() => void fetchAdminNotifications()}
+                onMarkNotificationRead={(id) => void handleMarkAdminAlertRead(id)}
+                onMarkAllNotificationsRead={() => void handleMarkAllAdminAlertsRead()}
+                requestedSubTab={walletRequestedSubTab}
+                onClearRequestedSubTab={() => setWalletRequestedSubTab(null)}
+              />
+            )}
+
+            {activeTab === 'payment-settings' && (
+              <PaymentSettingsTab currentUser={currentUser} />
+            )}
+
             {activeTab === 'settings' && (
               <SettingsPermissionsTab
                 settings={systemSettings}
@@ -1050,6 +1229,33 @@ export function AdminDashboard({
         winner={inspectingWinner}
         onClose={() => setInspectingWinner(null)}
       />
+
+      {/* Admin Financial Alerts Notification Center Modal */}
+      {isAdminUser && (
+        <Dialog
+          isOpen={isAdminAlertsModalOpen}
+          onClose={() => setIsAdminAlertsModalOpen(false)}
+          size="xl"
+          title="Admin Financial Alerts Center"
+          headerIcon={<Bell className="w-4 h-4" />}
+        >
+          <div className="p-4 sm:p-5 bg-[var(--bg-canvas)]">
+            <AdminNotificationsSection
+              notifications={adminAlerts}
+              unreadCount={adminAlertsUnreadCount}
+              loading={adminAlertsLoading}
+              onRefresh={() => void fetchAdminNotifications()}
+              onMarkRead={(id) => void handleMarkAdminAlertRead(id)}
+              onMarkAllRead={() => void handleMarkAllAdminAlertsRead()}
+              onNavigateWalletSubTab={(target) => {
+                setIsAdminAlertsModalOpen(false);
+                setActiveTab('wallet');
+                setWalletRequestedSubTab(target);
+              }}
+            />
+          </div>
+        </Dialog>
+      )}
     </div>
   );
 }
