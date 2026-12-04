@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
   db as defaultDb,
-  DbUserRow,
+  type DbUserRow,
   etbToMinor,
   minorToEtb,
-} from '../db/sqlite';
-import { recordPaymentAuditEvent } from './paymentAuditService';
+} from '../db/sqlite.ts';
+import { recordPaymentAuditEvent } from './paymentAuditService.ts';
 
 export type LedgerEntryType =
   | 'telebirr_deposit'

@@ -452,7 +452,7 @@ export const CollapsibleGameInfo: React.FC<CollapsibleGameInfoProps> = ({
       </Dialog>
     </>
   );
-};
+});
 
 // Helper: 5x5 pattern visual grid preview
 function PatternGridPreview({ pattern }: { pattern: WinningPattern }) {

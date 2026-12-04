@@ -1356,6 +1356,26 @@ const MIGRATIONS: MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 11,
+    name: '011_performance_indexes',
+    up: ({ db }) => {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires
+          ON auth_sessions (expires_at);
+
+        CREATE INDEX IF NOT EXISTS idx_wallet_ledger_ref
+          ON wallet_ledger (reference_type, reference_id);
+
+        CREATE INDEX IF NOT EXISTS idx_users_role
+          ON users (role);
+
+        CREATE INDEX IF NOT EXISTS idx_notifications_dedupe
+          ON notifications (dedupe_key)
+          WHERE dedupe_key IS NOT NULL;
+      `);
+    },
+  },
 ];
 
 export function runMigrations(

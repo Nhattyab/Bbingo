@@ -1,10 +1,10 @@
 import type { Request, Response, NextFunction } from 'express';
 import {
   mapDbUserToPublic,
-  PublicUser,
+  type PublicUser,
   validateAuthSession,
   verifyAuthToken,
-} from './authService';
+} from './authService.ts';
 
 export interface AuthenticatedRequest extends Request {
   authUser?: PublicUser;

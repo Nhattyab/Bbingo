@@ -1,10 +1,10 @@
-import { db, etbToMinor, minorToEtb, roundMoney } from '../db/sqlite';
-import { recordPaymentAuditEvent } from './paymentAuditService';
+import { db, etbToMinor, minorToEtb, roundMoney } from '../db/sqlite.ts';
+import { recordPaymentAuditEvent } from './paymentAuditService.ts';
 import {
-  TelebirrDepositRow,
+  type TelebirrDepositRow,
   walletService,
-} from './walletService';
-import type { VerifyEtData } from './verifyEtClient';
+} from './walletService.ts';
+import type { VerifyEtData } from './verifyEtClient.ts';
 
 export function parseTelebirrAmount(raw: unknown): number | null {
   if (typeof raw === 'number') {

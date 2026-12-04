@@ -2,13 +2,13 @@ import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
   db as defaultDb,
-  DbUserRow,
+  type DbUserRow,
   etbToMinor,
   minorToEtb,
   roundMoney,
-} from '../db/sqlite';
-import { recordPaymentAuditEvent } from './paymentAuditService';
-import { safeEmitFinancialNotification } from './notificationService';
+} from '../db/sqlite.ts';
+import { recordPaymentAuditEvent } from './paymentAuditService.ts';
+import { safeEmitFinancialNotification } from './notificationService.ts';
 import type {
   DepositProvider,
   DepositRequestStatus,
@@ -37,7 +37,7 @@ import type {
   WithdrawalRequest,
   WithdrawalRequestStatus,
   WithdrawalStatusHistoryEntry,
-} from '../../types/wallet';
+} from '../../types/wallet.ts';
 
 export type Phase1DepositStatus =
   | 'PENDING'

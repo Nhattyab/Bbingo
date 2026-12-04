@@ -54,7 +54,7 @@ type CardFilter = 'all' | 'registered' | 'unregistered' | 'blocked';
 
 const COLUMNS: BingoColumn[] = ['B', 'I', 'N', 'G', 'O'];
 
-export const BingoCardView: React.FC<BingoCardViewProps> = ({
+export const BingoCardView: React.FC<BingoCardViewProps> = React.memo(({
   cards,
   gameStatus,
   registrationOpen,
@@ -87,13 +87,16 @@ export const BingoCardView: React.FC<BingoCardViewProps> = ({
   const [focusMode, setFocusMode] = useState<boolean>(false);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
 
-  const blockedIdSet = useMemo(
-    () => new Set((blockedCards || []).map((b) => b.cardId)),
-    [blockedCards]
-  );
+  const blockedReasonMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of blockedCards || []) {
+      map.set(b.cardId, b.reason || 'Card is blocked.');
+    }
+    return map;
+  }, [blockedCards]);
 
   const isCardBlockedCheck = (card: BingoCard) =>
-    Boolean(card.isBlocked || blockedIdSet.has(card.id));
+    Boolean(card.isBlocked || blockedReasonMap.has(card.id));
 
   const getMarkedCount = (card: BingoCard): number => {
     let count = 0;
@@ -124,12 +127,13 @@ export const BingoCardView: React.FC<BingoCardViewProps> = ({
 
   const filteredCards = useMemo(() => {
     return sortedCards.filter((card) => {
-      if (filter === 'registered') return card.isRegistered && !isCardBlockedCheck(card);
-      if (filter === 'unregistered') return !card.isRegistered && !isCardBlockedCheck(card);
-      if (filter === 'blocked') return isCardBlockedCheck(card);
+      const blocked = Boolean(card.isBlocked || blockedReasonMap.has(card.id));
+      if (filter === 'registered') return card.isRegistered && !blocked;
+      if (filter === 'unregistered') return !card.isRegistered && !blocked;
+      if (filter === 'blocked') return blocked;
       return true;
     });
-  }, [sortedCards, filter, blockedIdSet]);
+  }, [sortedCards, filter, blockedReasonMap]);
 
   // Keep selectedCardId synced with available cards
   useEffect(() => {
@@ -175,9 +179,21 @@ export const BingoCardView: React.FC<BingoCardViewProps> = ({
     );
   }
 
-  const registeredCount = cards.filter((c) => c.isRegistered && !isCardBlockedCheck(c)).length;
-  const unregisteredCount = cards.filter((c) => !c.isRegistered && !isCardBlockedCheck(c)).length;
-  const blockedCount = cards.filter((c) => isCardBlockedCheck(c)).length;
+  const { registeredCount, unregisteredCount, blockedCount } = useMemo(() => {
+    let registered = 0;
+    let unregistered = 0;
+    let blocked = 0;
+    for (const c of cards) {
+      if (c.isBlocked || blockedReasonMap.has(c.id)) {
+        blocked++;
+      } else if (c.isRegistered) {
+        registered++;
+      } else {
+        unregistered++;
+      }
+    }
+    return { registeredCount: registered, unregisteredCount: unregistered, blockedCount: blocked };
+  }, [cards, blockedReasonMap]);
 
   const isPlayActive =
     gameStatus === 'running' ||
@@ -483,7 +499,7 @@ export const BingoCardView: React.FC<BingoCardViewProps> = ({
             const isCardBlocked = isCardBlockedCheck(card);
             const cardBlockReason =
               card.blockReason ||
-              blockedCards?.find((b) => b.cardId === card.id)?.reason ||
+              blockedReasonMap.get(card.id) ||
               'Card is blocked.';
             const isSelected = selectedCardId === card.id;
 
@@ -840,4 +856,4 @@ export const BingoCardView: React.FC<BingoCardViewProps> = ({
       )}
     </Card>
   );
-};
+});

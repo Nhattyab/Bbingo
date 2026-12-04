@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
-import { db } from '../db/sqlite';
-import { recordPaymentAuditEvent } from './paymentAuditService';
-import { processVerificationOutcome } from './verificationProcessor';
-import type { TelebirrDepositRow } from './walletService';
-import type { VerifyEtData } from './verifyEtClient';
+import { db } from '../db/sqlite.ts';
+import { recordPaymentAuditEvent } from './paymentAuditService.ts';
+import { processVerificationOutcome } from './verificationProcessor.ts';
+import type { TelebirrDepositRow } from './walletService.ts';
+import type { VerifyEtData } from './verifyEtClient.ts';
 
 const MAX_WEBHOOK_SKEW_MS = 5 * 60 * 1000;
 

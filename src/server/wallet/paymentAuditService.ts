@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db } from '../db/sqlite';
+import { db } from '../db/sqlite.ts';
 
 export interface PaymentAuditEventRow {
   id: string;

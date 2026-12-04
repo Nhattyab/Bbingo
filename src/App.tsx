@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   GameSession,
   BingoCard,
-  BingoBall,
   User,
   UserPreferences,
   LocalUndoAction,
@@ -14,25 +13,7 @@ import { CollapsibleGameInfo } from './components/CollapsibleGameInfo';
 import { CalledNumbersHistory } from './components/CalledNumbersHistory';
 import { LiveAnnouncements } from './components/LiveAnnouncements';
 import { BingoCardView } from './components/BingoCardView';
-import { CardGenerationModal } from './components/CardGenerationModal';
-import { DeleteCardModal } from './components/DeleteCardModal';
-import { CardInspectModal } from './components/CardInspectModal';
-import { WinnerCardModal } from './components/WinnerCardModal';
-import { SettingsModal } from './components/SettingsModal';
-import { NavigationDrawer } from './components/NavigationDrawer';
-import { GameRulesModal } from './components/GameRulesModal';
-import { GameHistoryModal } from './components/GameHistoryModal';
-import { SavedCardsModal } from './components/SavedCardsModal';
-import { ProfileModal } from './components/ProfileModal';
-import { AuthModal } from './components/AuthModal';
-import { ClaimCelebrationModal } from './components/ClaimCelebrationModal';
-import { NumberDetailModal } from './components/NumberDetailModal';
 import { SplashScreen } from './components/SplashScreen';
-import { HostControlsModal } from './components/HostControlsModal';
-import { WalletsModal } from './components/WalletsModal';
-import { NotificationCenterModal } from './components/NotificationCenterModal';
-import { AdminDashboard } from './components/admin/AdminDashboard';
-import { WINNING_RULE_LABELS } from './utils/bingoRules';
 import { useLanguage } from './context/LanguageContext';
 import type { FinancialNotification, NotificationListResponse } from './types/wallet';
 import { Bell } from 'lucide-react';
@@ -45,6 +26,23 @@ import {
   setAuthToken,
   setUnauthorizedHandler,
 } from './utils/apiClient';
+
+const CardGenerationModal = lazy(() => import('./components/CardGenerationModal').then((m) => ({ default: m.CardGenerationModal })));
+const DeleteCardModal = lazy(() => import('./components/DeleteCardModal').then((m) => ({ default: m.DeleteCardModal })));
+const CardInspectModal = lazy(() => import('./components/CardInspectModal').then((m) => ({ default: m.CardInspectModal })));
+const WinnerCardModal = lazy(() => import('./components/WinnerCardModal').then((m) => ({ default: m.WinnerCardModal })));
+const SettingsModal = lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })));
+const NavigationDrawer = lazy(() => import('./components/NavigationDrawer').then((m) => ({ default: m.NavigationDrawer })));
+const GameRulesModal = lazy(() => import('./components/GameRulesModal').then((m) => ({ default: m.GameRulesModal })));
+const GameHistoryModal = lazy(() => import('./components/GameHistoryModal').then((m) => ({ default: m.GameHistoryModal })));
+const SavedCardsModal = lazy(() => import('./components/SavedCardsModal').then((m) => ({ default: m.SavedCardsModal })));
+const ProfileModal = lazy(() => import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal })));
+const AuthModal = lazy(() => import('./components/AuthModal').then((m) => ({ default: m.AuthModal })));
+const ClaimCelebrationModal = lazy(() => import('./components/ClaimCelebrationModal').then((m) => ({ default: m.ClaimCelebrationModal })));
+const NumberDetailModal = lazy(() => import('./components/NumberDetailModal').then((m) => ({ default: m.NumberDetailModal })));
+const WalletsModal = lazy(() => import('./components/WalletsModal').then((m) => ({ default: m.WalletsModal })));
+const NotificationCenterModal = lazy(() => import('./components/NotificationCenterModal').then((m) => ({ default: m.NotificationCenterModal })));
+const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard').then((m) => ({ default: m.AdminDashboard })));
 
 export default function App() {
   const { t, language } = useLanguage();
@@ -93,7 +91,6 @@ export default function App() {
   const [selectedWinner, setSelectedWinner] = useState<Winner | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
-  const [isHostControlsOpen, setIsHostControlsOpen] = useState<boolean>(false);
   const [isRulesOpen, setIsRulesOpen] = useState<boolean>(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState<boolean>(false);
   const [isSavedCardsOpen, setIsSavedCardsOpen] = useState<boolean>(false);
@@ -113,6 +110,7 @@ export default function App() {
   const prevBallCountRef = useRef<number>(0);
   const prevStatusRef = useRef<string>('');
   const prevClaimWindowRef = useRef<boolean>(false);
+  const sseConnectedRef = useRef<boolean>(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const resetClientSessionState = (noticeMessage: string | null = null) => {
@@ -163,8 +161,25 @@ export default function App() {
     }
   };
 
+  // Lightweight balance refresh on financial notifications without re-fetching cards
+  const refreshUserBalance = useCallback(async () => {
+    if (!currentUser?.id || !getAuthToken()) return;
+    try {
+      const res = await authFetch('/api/auth/me');
+      if (res.ok) {
+        const freshUser: User = await res.json();
+        setCurrentUser((prev) => {
+          if (!prev || prev.id !== freshUser.id) return prev;
+          return freshUser;
+        });
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, [currentUser?.id]);
+
   // Fetch initial game state and cards
-  const fetchGameAndCards = async () => {
+  const fetchGameAndCards = useCallback(async () => {
     try {
       const gameRes = await fetchWithRetry('/api/game/current');
       if (gameRes.ok) {
@@ -215,8 +230,9 @@ export default function App() {
           const cardsData: BingoCard[] = await cardsResult.value.json();
           setCards((prevCards) => {
             if (!prevCards || prevCards.length === 0) return cardsData;
+            const prevMap = new Map(prevCards.map((c) => [c.id, c]));
             return cardsData.map((newCard) => {
-              const prev = prevCards.find((c) => c.id === newCard.id);
+              const prev = prevMap.get(newCard.id);
               if (!prev) return newCard;
               // Preserve client-marked numbers so changing settings never unmarks cells
               const mergedMarked = newCard.marked.map((row, r) =>
@@ -236,12 +252,12 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [currentUser?.id]);
 
   // Refetch when authenticated user ID changes
   useEffect(() => {
-    fetchGameAndCards();
-  }, [currentUser?.id]);
+    void fetchGameAndCards();
+  }, [fetchGameAndCards]);
 
   // Fetch player notifications & fallback poll every 20s
   const fetchPlayerNotifications = async () => {
@@ -310,7 +326,10 @@ export default function App() {
     }
     void fetchPlayerNotifications();
     const timer = setInterval(() => {
-      void fetchPlayerNotifications();
+      // Skip aggressive polling when SSE pushes real-time FINANCIAL_NOTIFICATION events
+      if (!sseConnectedRef.current) {
+        void fetchPlayerNotifications();
+      }
     }, 20000);
     return () => clearInterval(timer);
   }, [currentUser?.id]);
@@ -329,6 +348,20 @@ export default function App() {
     let sse: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
+    let reconnectDelayMs = 1500;
+
+    const scheduleReconnect = () => {
+      sseConnectedRef.current = false;
+      if (sse) sse.close();
+      if (!reconnectTimeout && !cancelled) {
+        const wait = reconnectDelayMs + Math.floor(Math.random() * 500);
+        reconnectDelayMs = Math.min(15000, reconnectDelayMs * 2);
+        reconnectTimeout = setTimeout(() => {
+          reconnectTimeout = null;
+          void setupSSE();
+        }, wait);
+      }
+    };
 
     const setupSSE = async () => {
       try {
@@ -345,6 +378,11 @@ export default function App() {
         }
         if (cancelled) return;
         sse = new EventSource(url);
+
+        sse.onopen = () => {
+          sseConnectedRef.current = true;
+          reconnectDelayMs = 1500;
+        };
 
         const handleGameUpdate = (updatedGame: GameSession) => {
           if (!updatedGame) return;
@@ -377,6 +415,7 @@ export default function App() {
 
         sse.addEventListener('INIT', (e: MessageEvent) => {
           try {
+            sseConnectedRef.current = true;
             const data: GameSession = JSON.parse(e.data);
             handleGameUpdate(data);
           } catch {}
@@ -397,18 +436,25 @@ export default function App() {
             if (data.game) {
               handleGameUpdate(data.game);
             } else if (data.ball) {
+              let newlyAdded = false;
               setGame((prev) => {
                 if (!prev) return prev;
                 const exists = prev.calledNumbers.some((b) => b.number === data.ball.number);
                 if (exists) return prev;
+                newlyAdded = true;
+                const nextCalled = [...prev.calledNumbers, data.ball];
+                prevBallCountRef.current = nextCalled.length;
                 return {
                   ...prev,
-                  calledNumbers: [...prev.calledNumbers, data.ball],
+                  status: data.status || prev.status,
+                  calledNumbers: nextCalled,
                   currentNumber: data.ball,
                 };
               });
-              soundManager.playBallPop();
-              soundManager.speakCall(data.ball.letter, data.ball.number);
+              if (newlyAdded) {
+                soundManager.playBallPop();
+                soundManager.speakCall(data.ball.letter, data.ball.number);
+              }
             }
           } catch (err) {
             console.error('SSE NUMBER_CALLED parse error:', err);
@@ -569,29 +615,18 @@ export default function App() {
                 setLatestNotificationToast(null);
               }, 7000);
             }
-            void fetchGameAndCards();
+            void refreshUserBalance();
           } catch {}
         });
 
         sse.onerror = () => {
-          if (sse) sse.close();
-          if (!reconnectTimeout && !cancelled) {
-            reconnectTimeout = setTimeout(() => {
-              reconnectTimeout = null;
-              void setupSSE();
-            }, 2500);
-          }
+          scheduleReconnect();
         };
       } catch (err) {
         if (!isTransientNetworkError(err)) {
           console.error('SSE initialization error:', err);
         }
-        if (!reconnectTimeout && !cancelled) {
-          reconnectTimeout = setTimeout(() => {
-            reconnectTimeout = null;
-            void setupSSE();
-          }, 2500);
-        }
+        scheduleReconnect();
       }
     };
 
@@ -599,43 +634,53 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      sseConnectedRef.current = false;
       if (sse) sse.close();
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
     };
-  }, [currentUser?.id]);
+  }, [currentUser?.id, fetchGameAndCards, refreshUserBalance]);
 
-  // Timers countdown calculation (ticks every 250ms for smooth live updates)
+  // Timers countdown calculation (only runs an active interval while a deadline is active)
   useEffect(() => {
-    const timer = setInterval(() => {
-      if (
-        (game?.status === 'starting_countdown' || game?.status === 'pre_game_countdown') &&
-        game.countdownDeadline
-      ) {
-        const remaining = Math.max(0, Math.ceil((game.countdownDeadline - Date.now()) / 1000));
-        setCountdownSeconds(remaining);
-      } else {
-        setCountdownSeconds(0);
-      }
+    const hasCountdown =
+      (game?.status === 'starting_countdown' || game?.status === 'pre_game_countdown') &&
+      Boolean(game?.countdownDeadline);
+    const hasClaimWindow = Boolean(game?.claimWindowActive && game?.claimWindowDeadline);
+    const hasCompletion = game?.status === 'game_completed' && Boolean(game?.completionDeadline);
 
-      if (game?.claimWindowActive && game.claimWindowDeadline) {
-        const remaining = Math.max(0, Math.ceil((game.claimWindowDeadline - Date.now()) / 1000));
-        setClaimWindowSeconds(remaining);
-      } else {
-        setClaimWindowSeconds(0);
-      }
+    const updateRemaining = () => {
+      const now = Date.now();
+      const nextCountdown = hasCountdown && game?.countdownDeadline
+        ? Math.max(0, Math.ceil((game.countdownDeadline - now) / 1000))
+        : 0;
+      const nextClaim = hasClaimWindow && game?.claimWindowDeadline
+        ? Math.max(0, Math.ceil((game.claimWindowDeadline - now) / 1000))
+        : 0;
+      const nextCompletion = hasCompletion && game?.completionDeadline
+        ? Math.max(0, Math.ceil((game.completionDeadline - now) / 1000))
+        : 0;
 
-      if (game?.status === 'game_completed' && game.completionDeadline) {
-        const remaining = Math.max(0, Math.ceil((game.completionDeadline - Date.now()) / 1000));
-        setCompletionSeconds(remaining);
-      } else {
-        setCompletionSeconds(0);
-      }
-    }, 250);
+      setCountdownSeconds((prev) => (prev === nextCountdown ? prev : nextCountdown));
+      setClaimWindowSeconds((prev) => (prev === nextClaim ? prev : nextClaim));
+      setCompletionSeconds((prev) => (prev === nextCompletion ? prev : nextCompletion));
+    };
 
+    updateRemaining();
+    if (!hasCountdown && !hasClaimWindow && !hasCompletion) {
+      return;
+    }
+
+    const timer = setInterval(updateRemaining, 250);
     return () => clearInterval(timer);
-  }, [game]);
+  }, [
+    game?.status,
+    game?.countdownDeadline,
+    game?.claimWindowActive,
+    game?.claimWindowDeadline,
+    game?.completionDeadline,
+  ]);
 
-  // Fallback Polling Sync: Ensures live updates even if SSE is temporarily delayed
+  // SSE-aware Fallback Polling Sync: slow safety reconciliation when SSE is open, fast recovery when disconnected
   useEffect(() => {
     const isLiveActive =
       game?.status === 'starting_countdown' ||
@@ -645,9 +690,15 @@ export default function App() {
       game?.status === 'claim_review' ||
       game?.status === 'checking_winners';
 
-    const intervalTime = isLiveActive ? 1500 : 5000;
+    const intervalTime = isLiveActive ? 2500 : 6000;
+    let lastReconcileAt = Date.now();
 
     const interval = setInterval(async () => {
+      const now = Date.now();
+      if (sseConnectedRef.current && now - lastReconcileAt < 15000) {
+        return;
+      }
+      lastReconcileAt = now;
       try {
         const res = await fetch('/api/game/current');
         if (res.ok) {
@@ -721,8 +772,37 @@ export default function App() {
     }
   };
 
+  const persistCellMarks = useCallback(async (cells: Array<{ cardId: string; row: number; col: number; marked: boolean }>) => {
+    if (cells.length === 0) return;
+    try {
+      if (cells.length === 1) {
+        const c = cells[0];
+        await authFetch('/api/game/cards/mark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cardId: c.cardId,
+            row: c.row,
+            col: c.col,
+            marked: c.marked,
+          }),
+        });
+      } else {
+        await authFetch('/api/game/cards/mark-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ updates: cells }),
+        });
+      }
+    } catch (e) {
+      if (!isTransientNetworkError(e)) {
+        console.error('Failed to persist mark:', e);
+      }
+    }
+  }, []);
+
   // REQUIREMENT 4 & Auto Complete (Cross-Card Marking Synchronization)
-  const handleToggleMark = async (
+  const handleToggleMark = useCallback(async (
     cardId: string,
     row: number,
     col: number,
@@ -743,13 +823,10 @@ export default function App() {
 
     soundManager.playDaub(nextMarked);
 
-    // List of cards and cell coordinates to modify
     const targetCardsToUpdate: { cardId: string; row: number; col: number }[] = [
       { cardId, row, col },
     ];
 
-    // If Auto Complete is ON, and number has been officially called,
-    // find all other eligible cards owned by player with this same number
     if (userPreferences.autoComplete && nextMarked && isNumberCalled && typeof cellValue === 'number') {
       cards.forEach((otherCard) => {
         if (otherCard.id !== cardId && otherCard.userId === currentUser?.id && !otherCard.isBlocked) {
@@ -764,7 +841,6 @@ export default function App() {
       });
     }
 
-    // Apply updates locally
     setCards((prev) =>
       prev.map((card) => {
         const updates = targetCardsToUpdate.filter((u) => u.cardId === card.id);
@@ -778,7 +854,6 @@ export default function App() {
       })
     );
 
-    // Record action in Undo stack
     const undoAction: LocalUndoAction = {
       type: nextMarked ? 'MARK_CELL' : 'UNMARK_CELL',
       cardId,
@@ -795,27 +870,18 @@ export default function App() {
     setUndoStack((prev) => [...prev, undoAction]);
     setRedoStack([]);
 
-    // Persist card mark(s) to server
-    for (const update of targetCardsToUpdate) {
-      authFetch('/api/game/cards/mark', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cardId: update.cardId,
-          row: update.row,
-          col: update.col,
-          isMarked: nextMarked,
-        }),
-      }).catch((e) => {
-        if (!isTransientNetworkError(e)) {
-          console.error('Failed to persist mark:', e);
-        }
-      });
-    }
-  };
+    void persistCellMarks(
+      targetCardsToUpdate.map((u) => ({
+        cardId: u.cardId,
+        row: u.row,
+        col: u.col,
+        marked: nextMarked,
+      }))
+    );
+  }, [cards, currentUser?.id, game?.calledNumbers, game?.isServiceSuspended, persistCellMarks, userPreferences.autoComplete]);
 
   // Undo Handler
-  const handleUndo = async () => {
+  const handleUndo = useCallback(async () => {
     if (undoStack.length === 0) return;
     const lastAction = undoStack[undoStack.length - 1];
     setUndoStack((prev) => prev.slice(0, -1));
@@ -840,23 +906,11 @@ export default function App() {
     );
 
     setRedoStack((prev) => [...prev, lastAction]);
-
-    for (const cell of allCells) {
-      authFetch('/api/game/cards/mark', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cardId: cell.cardId,
-          row: cell.row,
-          col: cell.col,
-          isMarked: revertedMarked,
-        }),
-      }).catch(() => {});
-    }
-  };
+    void persistCellMarks(allCells.map((c) => ({ ...c, marked: revertedMarked })));
+  }, [persistCellMarks, undoStack]);
 
   // Redo Handler
-  const handleRedo = async () => {
+  const handleRedo = useCallback(async () => {
     if (redoStack.length === 0) return;
     const actionToRedo = redoStack[redoStack.length - 1];
     setRedoStack((prev) => prev.slice(0, -1));
@@ -881,23 +935,11 @@ export default function App() {
     );
 
     setUndoStack((prev) => [...prev, actionToRedo]);
-
-    for (const cell of allCells) {
-      authFetch('/api/game/cards/mark', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cardId: cell.cardId,
-          row: cell.row,
-          col: cell.col,
-          isMarked: redoMarked,
-        }),
-      }).catch(() => {});
-    }
-  };
+    void persistCellMarks(allCells.map((c) => ({ ...c, marked: redoMarked })));
+  }, [persistCellMarks, redoStack]);
 
   // Register Card Handler
-  const handleRegisterCard = async (cardId: string) => {
+  const handleRegisterCard = useCallback(async (cardId: string) => {
     if (!game || !currentUser) return;
     setRegisteringCardId(cardId);
     setRegistrationConflictError(null);
@@ -925,19 +967,19 @@ export default function App() {
     } finally {
       setRegisteringCardId(null);
     }
-  };
+  }, [currentUser, game]);
 
   // Register All Cards Handler
-  const handleRegisterAllCards = async () => {
+  const handleRegisterAllCards = useCallback(async () => {
     if (!game || !currentUser) return;
     const unregisteredCards = cards.filter((c) => !c.isRegistered && !c.isBlocked);
     for (const card of unregisteredCards) {
       await handleRegisterCard(card.id);
     }
-  };
+  }, [cards, currentUser, game, handleRegisterCard]);
 
   // REQUIREMENT 11: Claim Bingo Handler (with clientMarked synchronicity to avoid race conditions)
-  const handleClaimBingo = async (cardId: string) => {
+  const handleClaimBingo = useCallback(async (cardId: string) => {
     if (!game || !currentUser) return;
     const targetCard = cards.find((c) => c.id === cardId);
     if (!targetCard) return;
@@ -970,7 +1012,6 @@ export default function App() {
       } else {
         const reasonText = data.reason || data.error || 'False Bingo claim! Card has been blocked.';
 
-        // 1. Immediately update cards in local state so card and BINGO button are instantly blocked
         setCards((prev) =>
           prev.map((c) =>
             c.id === cardId
@@ -979,7 +1020,6 @@ export default function App() {
           )
         );
 
-        // 2. Immediately update game.blockedCards in local state
         setGame((prev) => {
           if (!prev) return prev;
           const newBlocked = [
@@ -997,15 +1037,13 @@ export default function App() {
           return { ...prev, blockedCards: newBlocked };
         });
 
-        // 3. Immediate, non-blocking toast warning banner
         setClaimFeedback({
           message: reasonText,
           type: 'warning',
         });
         setTimeout(() => setClaimFeedback(null), 8000);
 
-        // 4. Authoritatively sync with server
-        fetchGameAndCards();
+        void fetchGameAndCards();
       }
     } catch {
       setClaimFeedback({
@@ -1016,10 +1054,10 @@ export default function App() {
     } finally {
       setClaimingCardId(null);
     }
-  };
+  }, [cards, currentUser, fetchGameAndCards, game]);
 
   // Generate Cards Handler
-  const handleGenerateCards = async (count: number): Promise<boolean> => {
+  const handleGenerateCards = useCallback(async (count: number): Promise<boolean> => {
     if (!currentUser) return false;
     try {
       const res = await authFetch('/api/game/cards/generate', {
@@ -1039,10 +1077,10 @@ export default function App() {
     } catch {
       return false;
     }
-  };
+  }, [currentUser]);
 
   // Clear marked numbers
-  const handleClearMarkedNumbers = () => {
+  const handleClearMarkedNumbers = useCallback(() => {
     setCards((prev) =>
       prev.map((card) => {
         const clearedMarked = card.marked.map((row, r) =>
@@ -1051,7 +1089,64 @@ export default function App() {
         return { ...card, marked: clearedMarked };
       })
     );
-  };
+  }, []);
+
+  const gameCalledNumbers = useMemo(() => game?.calledNumbers || [], [game?.calledNumbers]);
+  const calledNumberValues = useMemo(
+    () => gameCalledNumbers.map((b) => b.number),
+    [gameCalledNumbers]
+  );
+  const gameBlockedCards = useMemo(() => game?.blockedCards || [], [game?.blockedCards]);
+  const gameAnnouncements = useMemo(() => game?.announcements || [], [game?.announcements]);
+
+  const handleOpenSettings = useCallback(() => setIsSettingsOpen(true), []);
+  const handleOpenMenu = useCallback(() => setIsMenuOpen(true), []);
+  const handleOpenHostControls = useCallback(() => setShowAdminPanel(true), []);
+  const handleOpenAuth = useCallback(() => setIsAuthOpen(true), []);
+  const handleOpenGenerateCards = useCallback(() => setIsGenerateOpen(true), []);
+  const handleToggleAutoComplete = useCallback(
+    () => setUserPreferences((prev) => ({ ...prev, autoComplete: !prev.autoComplete })),
+    []
+  );
+  const handleSetSortBy = useCallback(
+    (sortBy: 'id' | 'recent' | 'registration' | 'marked') =>
+      setUserPreferences((prev) => ({ ...prev, sortBy })),
+    []
+  );
+  const handleSetGridColumns = useCallback(
+    (gridColumns: 1 | 2 | 3) => setUserPreferences((prev) => ({ ...prev, gridColumns })),
+    []
+  );
+  const handleSelectBallNumber = useCallback((num: number) => setSelectedBallNumber(num), []);
+  const handleSelectBall = useCallback((ball: { number: number }) => setSelectedBallNumber(ball.number), []);
+  const handleSelectWinnerCard = useCallback((winner: Winner) => setSelectedWinner(winner), []);
+  const handleSelectBlockedCardId = useCallback(
+    (cardId: string) => {
+      const card = cards.find((c) => c.id === cardId);
+      if (card) {
+        setInspectingCard(card);
+      } else {
+        setInspectingCard({
+          id: cardId,
+          gameId: game?.id || 'game-active',
+          userId: 'player',
+          matrix: [
+            [1, 16, 31, 46, 61],
+            [2, 17, 32, 47, 62],
+            [3, 18, 'FREE', 48, 63],
+            [4, 19, 34, 49, 64],
+            [5, 20, 35, 50, 65],
+          ],
+          marked: Array(5).fill(Array(5).fill(false)),
+          isRegistered: true,
+          isBlocked: true,
+          createdAt: Date.now(),
+          cardDateString: new Date().toISOString().split('T')[0],
+        });
+      }
+    },
+    [cards, game?.id]
+  );
 
   if (loading) {
     return <SplashScreen />;
@@ -1062,15 +1157,17 @@ export default function App() {
 
   if (showAdminPanel && isHostOrAdmin) {
     return (
-      <AdminDashboard
-        currentUser={currentUser}
-        game={game}
-        countdownSeconds={countdownSeconds}
-        claimWindowSeconds={claimWindowSeconds}
-        onReturnToPlayerApp={() => setShowAdminPanel(false)}
-        onRefreshGame={fetchGameAndCards}
-        onLogout={handleLogout}
-      />
+      <Suspense fallback={<SplashScreen />}>
+        <AdminDashboard
+          currentUser={currentUser}
+          game={game}
+          countdownSeconds={countdownSeconds}
+          claimWindowSeconds={claimWindowSeconds}
+          onReturnToPlayerApp={() => setShowAdminPanel(false)}
+          onRefreshGame={fetchGameAndCards}
+          onLogout={handleLogout}
+        />
+      </Suspense>
     );
   }
 
@@ -1084,10 +1181,10 @@ export default function App() {
         canRedo={redoStack.length > 0}
         onUndo={handleUndo}
         onRedo={handleRedo}
-        onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenMenu={() => setIsMenuOpen(true)}
-        onOpenHostControls={() => setShowAdminPanel(true)}
-        onOpenAuth={() => setIsAuthOpen(true)}
+        onOpenSettings={handleOpenSettings}
+        onOpenMenu={handleOpenMenu}
+        onOpenHostControls={handleOpenHostControls}
+        onOpenAuth={handleOpenAuth}
       />
 
       {/* Main Player View Content */}
@@ -1161,7 +1258,7 @@ export default function App() {
           {/* Left Column: Active Status / Countdown / Announcements + Game Info */}
           <div className="lg:col-span-5 space-y-3 min-w-0">
             <LiveAnnouncements
-              announcements={game?.announcements || []}
+              announcements={gameAnnouncements}
               isServiceSuspended={game?.isServiceSuspended}
               game={game}
               countdownSeconds={countdownSeconds}
@@ -1171,73 +1268,46 @@ export default function App() {
 
             <CollapsibleGameInfo
               game={game}
-              calledNumbers={game?.calledNumbers || []}
+              calledNumbers={gameCalledNumbers}
               latestBall={game?.currentNumber || null}
               countdownSeconds={countdownSeconds}
               completionSeconds={completionSeconds}
-              onNumberClick={(num) => setSelectedBallNumber(num)}
+              onNumberClick={handleSelectBallNumber}
               isHost={isHostOrAdmin}
-              onSelectWinnerCard={(winner) => setSelectedWinner(winner)}
-              onSelectBlockedCardId={(cardId) => {
-                const card = cards.find((c) => c.id === cardId);
-                if (card) {
-                  setInspectingCard(card);
-                } else {
-                  setInspectingCard({
-                    id: cardId,
-                    gameId: game?.id || 'game-active',
-                    userId: 'player',
-                    matrix: [
-                      [1, 16, 31, 46, 61],
-                      [2, 17, 32, 47, 62],
-                      [3, 18, 'FREE', 48, 63],
-                      [4, 19, 34, 49, 64],
-                      [5, 20, 35, 50, 65],
-                    ],
-                    marked: Array(5).fill(Array(5).fill(false)),
-                    isRegistered: true,
-                    isBlocked: true,
-                    createdAt: Date.now(),
-                    cardDateString: new Date().toISOString().split('T')[0],
-                  });
-                }
-              }}
+              onSelectWinnerCard={handleSelectWinnerCard}
+              onSelectBlockedCardId={handleSelectBlockedCardId}
             />
           </div>
 
           {/* Right Column: Called Numbers Stream & Player Bingo Cards */}
           <div className="lg:col-span-7 space-y-3 min-w-0">
             <CalledNumbersHistory
-              calledNumbers={game?.calledNumbers || []}
+              calledNumbers={gameCalledNumbers}
               selectedNumber={selectedBallNumber}
-              onSelectBall={(ball) => setSelectedBallNumber(ball.number)}
+              onSelectBall={handleSelectBall}
             />
 
             <BingoCardView
               cards={cards}
-              calledNumbers={(game?.calledNumbers || []).map((b) => b.number)}
+              calledNumbers={calledNumberValues}
               gameStatus={game?.status || 'setup'}
               registrationOpen={Boolean(game?.registrationOpen)}
               claimWindowActive={Boolean(game?.claimWindowActive)}
               claimWindowSeconds={claimWindowSeconds}
-              blockedCards={game?.blockedCards || []}
+              blockedCards={gameBlockedCards}
               gridColumns={userPreferences.gridColumns}
               sortBy={userPreferences.sortBy}
               autoComplete={userPreferences.autoComplete}
-              onToggleAutoComplete={() =>
-                setUserPreferences((prev) => ({ ...prev, autoComplete: !prev.autoComplete }))
-              }
-              onSetSortBy={(sortBy) =>
-                setUserPreferences((prev) => ({ ...prev, sortBy }))
-              }
+              onToggleAutoComplete={handleToggleAutoComplete}
+              onSetSortBy={handleSetSortBy}
               onToggleMark={handleToggleMark}
               onRegisterCard={handleRegisterCard}
               onRegisterAllCards={handleRegisterAllCards}
               onClaimBingo={handleClaimBingo}
-              onPromptDeleteCard={(card) => setCardToDelete(card)}
-              onInspectCard={(card) => setInspectingCard(card)}
-              onSetGridColumns={(cols) => setUserPreferences((prev) => ({ ...prev, gridColumns: cols }))}
-              onOpenGenerateCards={() => setIsGenerateOpen(true)}
+              onPromptDeleteCard={setCardToDelete}
+              onInspectCard={setInspectingCard}
+              onSetGridColumns={handleSetGridColumns}
+              onOpenGenerateCards={handleOpenGenerateCards}
               canUndo={undoStack.length > 0}
               canRedo={redoStack.length > 0}
               onUndo={handleUndo}
@@ -1250,204 +1320,222 @@ export default function App() {
         </div>
       </main>
 
-      {/* REQUIREMENT 3: Delete Card Confirmation Modal */}
-      <DeleteCardModal
-        card={cardToDelete}
-        isOpen={Boolean(cardToDelete)}
-        onClose={() => setCardToDelete(null)}
-        onConfirm={handleConfirmDeleteCard}
-        isDeleting={isDeletingCard}
-      />
+      {/* Lazily Loaded Modals & Drawers */}
+      <Suspense fallback={null}>
+        {cardToDelete && (
+          <DeleteCardModal
+            card={cardToDelete}
+            isOpen={Boolean(cardToDelete)}
+            onClose={() => setCardToDelete(null)}
+            onConfirm={handleConfirmDeleteCard}
+            isDeleting={isDeletingCard}
+          />
+        )}
 
-      {/* Card Generation Modal */}
-      <CardGenerationModal
-        isOpen={isGenerateOpen}
-        onClose={() => setIsGenerateOpen(false)}
-        onGenerate={handleGenerateCards}
-        currentCardCount={cards.length}
-        maxCards={game?.maxCardsPerPlayer || 10}
-        entryPrice={game?.entryPrice || 0}
-      />
+        {isGenerateOpen && (
+          <CardGenerationModal
+            isOpen={isGenerateOpen}
+            onClose={() => setIsGenerateOpen(false)}
+            onGenerate={handleGenerateCards}
+            currentCardCount={cards.length}
+            maxCards={game?.maxCardsPerPlayer || 10}
+            entryPrice={game?.entryPrice || 0}
+          />
+        )}
 
-      {/* Card Inspector Modal (for blocked and user cards) */}
-      <CardInspectModal
-        card={inspectingCard}
-        calledNumbers={game?.calledNumbers || []}
-        onClose={() => setInspectingCard(null)}
-      />
+        {inspectingCard && (
+          <CardInspectModal
+            card={inspectingCard}
+            calledNumbers={gameCalledNumbers}
+            onClose={() => setInspectingCard(null)}
+          />
+        )}
 
-      {/* Winner Card Modal */}
-      <WinnerCardModal
-        winner={selectedWinner}
-        onClose={() => setSelectedWinner(null)}
-      />
+        {selectedWinner && (
+          <WinnerCardModal
+            winner={selectedWinner}
+            onClose={() => setSelectedWinner(null)}
+          />
+        )}
 
-      {/* Claim Celebration Modal */}
-      <ClaimCelebrationModal
-        winner={celebrationWinner}
-        onClose={() => setCelebrationWinner(null)}
-        onViewWallet={() => {
-          setActiveNavTab('wallets');
-          setWalletInitialTab('deposit');
-          setIsWalletsOpen(true);
-        }}
-      />
+        {celebrationWinner && (
+          <ClaimCelebrationModal
+            winner={celebrationWinner}
+            onClose={() => setCelebrationWinner(null)}
+            onViewWallet={() => {
+              setActiveNavTab('wallets');
+              setWalletInitialTab('deposit');
+              setIsWalletsOpen(true);
+            }}
+          />
+        )}
 
-      {/* Ball Detail Modal */}
-      <NumberDetailModal
-        number={selectedBallNumber}
-        ball={
-          game?.calledNumbers?.find((b) => b.number === selectedBallNumber) || null
-        }
-        isCalled={(game?.calledNumbers || []).some((b) => b.number === selectedBallNumber)}
-        onClose={() => setSelectedBallNumber(null)}
-      />
+        {selectedBallNumber !== null && (
+          <NumberDetailModal
+            number={selectedBallNumber}
+            ball={
+              gameCalledNumbers.find((b) => b.number === selectedBallNumber) || null
+            }
+            isCalled={gameCalledNumbers.some((b) => b.number === selectedBallNumber)}
+            onClose={() => setSelectedBallNumber(null)}
+          />
+        )}
 
-      {/* Settings Modal */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => {
-          setIsSettingsOpen(false);
-          setActiveNavTab('game');
-        }}
-        preferences={userPreferences}
-        onUpdatePreferences={(newPrefs) =>
-          setUserPreferences((prev) => ({ ...prev, ...newPrefs }))
-        }
-        onClearMarkedNumbers={handleClearMarkedNumbers}
-        onLogout={handleLogout}
-      />
+        {isSettingsOpen && (
+          <SettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => {
+              setIsSettingsOpen(false);
+              setActiveNavTab('game');
+            }}
+            preferences={userPreferences}
+            onUpdatePreferences={(newPrefs) =>
+              setUserPreferences((prev) => ({ ...prev, ...newPrefs }))
+            }
+            onClearMarkedNumbers={handleClearMarkedNumbers}
+            onLogout={handleLogout}
+          />
+        )}
 
-      {/* Navigation Drawer */}
-      <NavigationDrawer
-        isOpen={isMenuOpen}
-        onClose={() => setIsMenuOpen(false)}
-        activeItem={activeNavTab}
-        onNavigate={(tab) => {
-          setActiveNavTab(tab);
-          if (tab === 'wallets') {
-            setWalletInitialTab('deposit');
-            setIsWalletsOpen(true);
-          }
-          if (tab === 'transactions') {
-            setWalletInitialTab('history');
-            setIsWalletsOpen(true);
-          }
-          if (tab === 'notifications') {
-            setIsNotificationsOpen(true);
-            void fetchPlayerNotifications();
-          }
-          if (tab === 'rules') setIsRulesOpen(true);
-          if (tab === 'history') setIsHistoryOpen(true);
-          if (tab === 'profile') setIsProfileOpen(true);
-          if (tab === 'settings') setIsSettingsOpen(true);
-        }}
-        user={currentUser}
-        onLogout={handleLogout}
-        onOpenSavedCards={() => setIsSavedCardsOpen(true)}
-        onOpenHostDashboard={isHostOrAdmin ? () => setShowAdminPanel(true) : undefined}
-        onOpenAuth={() => setIsAuthOpen(true)}
-        unreadNotificationsCount={unreadNotificationsCount}
-      />
+        {isMenuOpen && (
+          <NavigationDrawer
+            isOpen={isMenuOpen}
+            onClose={() => setIsMenuOpen(false)}
+            activeItem={activeNavTab}
+            onNavigate={(tab) => {
+              setActiveNavTab(tab);
+              if (tab === 'wallets') {
+                setWalletInitialTab('deposit');
+                setIsWalletsOpen(true);
+              }
+              if (tab === 'transactions') {
+                setWalletInitialTab('history');
+                setIsWalletsOpen(true);
+              }
+              if (tab === 'notifications') {
+                setIsNotificationsOpen(true);
+                void fetchPlayerNotifications();
+              }
+              if (tab === 'rules') setIsRulesOpen(true);
+              if (tab === 'history') setIsHistoryOpen(true);
+              if (tab === 'profile') setIsProfileOpen(true);
+              if (tab === 'settings') setIsSettingsOpen(true);
+            }}
+            user={currentUser}
+            onLogout={handleLogout}
+            onOpenSavedCards={() => setIsSavedCardsOpen(true)}
+            onOpenHostDashboard={isHostOrAdmin ? () => setShowAdminPanel(true) : undefined}
+            onOpenAuth={() => setIsAuthOpen(true)}
+            unreadNotificationsCount={unreadNotificationsCount}
+          />
+        )}
 
-      {/* Player Notification Center Modal */}
-      <NotificationCenterModal
-        isOpen={isNotificationsOpen}
-        onClose={() => {
-          setIsNotificationsOpen(false);
-          setActiveNavTab('game');
-        }}
-        notifications={notifications}
-        unreadCount={unreadNotificationsCount}
-        loading={notificationsLoading}
-        error={notificationsError}
-        onRefresh={() => void fetchPlayerNotifications()}
-        onMarkRead={(id) => void handleMarkNotificationRead(id)}
-        onMarkAllRead={() => void handleMarkAllNotificationsRead()}
-        onOpenWallet={() => {
-          setActiveNavTab('wallets');
-          setWalletInitialTab('deposit');
-          setIsWalletsOpen(true);
-        }}
-      />
+        {isNotificationsOpen && (
+          <NotificationCenterModal
+            isOpen={isNotificationsOpen}
+            onClose={() => {
+              setIsNotificationsOpen(false);
+              setActiveNavTab('game');
+            }}
+            notifications={notifications}
+            unreadCount={unreadNotificationsCount}
+            loading={notificationsLoading}
+            error={notificationsError}
+            onRefresh={() => void fetchPlayerNotifications()}
+            onMarkRead={(id) => void handleMarkNotificationRead(id)}
+            onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+            onOpenWallet={() => {
+              setActiveNavTab('wallets');
+              setWalletInitialTab('deposit');
+              setIsWalletsOpen(true);
+            }}
+          />
+        )}
 
-      {/* Wallets Deposit Verification Portal */}
-      <WalletsModal
-        isOpen={isWalletsOpen}
-        onClose={() => {
-          setIsWalletsOpen(false);
-          setActiveNavTab('game');
-        }}
-        user={currentUser}
-        initialTab={walletInitialTab}
-        onOpenAuth={() => setIsAuthOpen(true)}
-        onBalanceUpdated={(newBalanceETB) => {
-          if (typeof newBalanceETB === 'number' && Number.isFinite(newBalanceETB)) {
-            setCurrentUser((prev) => (prev ? { ...prev, balance: newBalanceETB } : prev));
-          }
-          void fetchGameAndCards();
-          void fetchPlayerNotifications();
-        }}
-      />
+        {isWalletsOpen && (
+          <WalletsModal
+            isOpen={isWalletsOpen}
+            onClose={() => {
+              setIsWalletsOpen(false);
+              setActiveNavTab('game');
+            }}
+            user={currentUser}
+            initialTab={walletInitialTab}
+            onOpenAuth={() => setIsAuthOpen(true)}
+            onBalanceUpdated={(newBalanceETB) => {
+              if (typeof newBalanceETB === 'number' && Number.isFinite(newBalanceETB)) {
+                setCurrentUser((prev) => (prev ? { ...prev, balance: newBalanceETB } : prev));
+              }
+              void refreshUserBalance();
+              void fetchPlayerNotifications();
+            }}
+          />
+        )}
 
-      {/* Game Rules Modal */}
-      <GameRulesModal
-        isOpen={isRulesOpen}
-        onClose={() => {
-          setIsRulesOpen(false);
-          setActiveNavTab('game');
-        }}
-      />
+        {isRulesOpen && (
+          <GameRulesModal
+            isOpen={isRulesOpen}
+            onClose={() => {
+              setIsRulesOpen(false);
+              setActiveNavTab('game');
+            }}
+          />
+        )}
 
-      {/* Game History Modal */}
-      <GameHistoryModal
-        isOpen={isHistoryOpen}
-        onClose={() => {
-          setIsHistoryOpen(false);
-          setActiveNavTab('game');
-        }}
-        currentUser={currentUser}
-      />
+        {isHistoryOpen && (
+          <GameHistoryModal
+            isOpen={isHistoryOpen}
+            onClose={() => {
+              setIsHistoryOpen(false);
+              setActiveNavTab('game');
+            }}
+            currentUser={currentUser}
+          />
+        )}
 
-      {/* Saved Cards Archive Modal */}
-      <SavedCardsModal
-        isOpen={isSavedCardsOpen}
-        onClose={() => {
-          setIsSavedCardsOpen(false);
-          setActiveNavTab('game');
-        }}
-        userId={currentUser?.id || ''}
-        onCardRestored={(card) => setCards((prev) => [...prev, card])}
-      />
+        {isSavedCardsOpen && (
+          <SavedCardsModal
+            isOpen={isSavedCardsOpen}
+            onClose={() => {
+              setIsSavedCardsOpen(false);
+              setActiveNavTab('game');
+            }}
+            userId={currentUser?.id || ''}
+            onCardRestored={(card) => setCards((prev) => [...prev, card])}
+          />
+        )}
 
-      {/* User Profile Modal */}
-      <ProfileModal
-        isOpen={isProfileOpen}
-        onClose={() => {
-          setIsProfileOpen(false);
-          setActiveNavTab('game');
-        }}
-        user={currentUser}
-        onOpenWallets={() => {
-          setActiveNavTab('wallets');
-          setWalletInitialTab('deposit');
-          setIsWalletsOpen(true);
-        }}
-      />
+        {isProfileOpen && (
+          <ProfileModal
+            isOpen={isProfileOpen}
+            onClose={() => {
+              setIsProfileOpen(false);
+              setActiveNavTab('game');
+            }}
+            user={currentUser}
+            onOpenWallets={() => {
+              setActiveNavTab('wallets');
+              setWalletInitialTab('deposit');
+              setIsWalletsOpen(true);
+            }}
+          />
+        )}
 
-      {/* Authentication Modal */}
-      <AuthModal
-        isOpen={isAuthOpen || !currentUser}
-        onClose={() => {
-          if (currentUser) {
-            setIsAuthOpen(false);
-            setAuthNotice(null);
-          }
-        }}
-        onSuccess={handleLoginSuccess}
-        canClose={Boolean(currentUser)}
-        notice={authNotice}
-      />
+        {(isAuthOpen || !currentUser) && (
+          <AuthModal
+            isOpen={isAuthOpen || !currentUser}
+            onClose={() => {
+              if (currentUser) {
+                setIsAuthOpen(false);
+                setAuthNotice(null);
+              }
+            }}
+            onSuccess={handleLoginSuccess}
+            canClose={Boolean(currentUser)}
+            notice={authNotice}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

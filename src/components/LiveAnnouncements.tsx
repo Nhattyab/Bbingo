@@ -13,7 +13,7 @@ interface LiveAnnouncementsProps {
   completionSeconds?: number;
 }
 
-export const LiveAnnouncements: React.FC<LiveAnnouncementsProps> = ({
+export const LiveAnnouncements: React.FC<LiveAnnouncementsProps> = React.memo(({
   announcements,
   isServiceSuspended,
   game,
@@ -188,4 +188,4 @@ export const LiveAnnouncements: React.FC<LiveAnnouncementsProps> = ({
       )}
     </div>
   );
-};
+});

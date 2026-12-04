@@ -24,7 +24,7 @@ interface HeaderProps {
   onOpenAuth: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({
+export const Header: React.FC<HeaderProps> = React.memo(({
   appName,
   user,
   canUndo,
@@ -131,4 +131,4 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
     </NavBar>
   );
-};
+});

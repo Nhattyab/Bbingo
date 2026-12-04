@@ -1,20 +1,20 @@
 import crypto from 'node:crypto';
-import { db, etbToMinor, minorToEtb, roundMoney } from '../db/sqlite';
-import { getUserById, PublicUser } from '../auth';
+import { db, etbToMinor, minorToEtb, roundMoney } from '../db/sqlite.ts';
+import { getUserById, type PublicUser } from '../auth/index.ts';
 import {
   listPaymentAuditEventsForDeposit,
   recordPaymentAuditEvent,
-} from './paymentAuditService';
+} from './paymentAuditService.ts';
 import {
   fetchVerificationStatus,
   isVerifyEtConfigured,
   submitTelebirrVerification,
-} from './verifyEtClient';
-import { processVerificationOutcome } from './verificationProcessor';
+} from './verifyEtClient.ts';
+import { processVerificationOutcome } from './verificationProcessor.ts';
 import {
-  TelebirrDepositRow,
+  type TelebirrDepositRow,
   walletService,
-} from './walletService';
+} from './walletService.ts';
 
 export class DepositServiceError extends Error {
   statusCode: number;

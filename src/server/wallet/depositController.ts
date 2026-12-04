@@ -1,9 +1,9 @@
 import { Router, type Response } from 'express';
 import {
-  AuthenticatedRequest,
+  type AuthenticatedRequest,
   requireAdminAuth,
   requireAuth,
-} from '../auth';
+} from '../auth/index.ts';
 import {
   createAndSubmitTelebirrDeposit,
   DepositServiceError,
@@ -12,7 +12,7 @@ import {
   listAllDepositsForAdmin,
   listPlayerDeposits,
   refreshDepositStatus,
-} from './depositService';
+} from './depositService.ts';
 
 // Sliding-window per-player rate limit for deposit submissions
 const depositSubmissionWindows = new Map<string, number[]>();

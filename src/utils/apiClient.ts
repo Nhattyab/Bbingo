@@ -31,8 +31,8 @@ export function isTransientNetworkError(err: unknown): boolean {
   if (!err) return false;
   if (err instanceof TypeError) return true;
   if (err instanceof Error) {
-    if (err.name === 'AbortError') return true;
-    return /failed to fetch|networkerror|load failed|network request failed/i.test(err.message);
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    return /failed to fetch|networkerror|load failed|network request failed|timed out|aborted/i.test(err.message);
   }
   return false;
 }
@@ -40,7 +40,8 @@ export function isTransientNetworkError(err: unknown): boolean {
 export async function fetchWithRetry(
   input: RequestInfo | URL,
   init: RequestInit = {},
-  maxRetries = 3
+  maxRetries = 3,
+  timeoutMs = 15000
 ): Promise<Response> {
   const method = (init.method || 'GET').toUpperCase();
   const canRetry = method === 'GET' || method === 'HEAD';
@@ -49,15 +50,50 @@ export async function fetchWithRetry(
 
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const externalSignal = init.signal;
+    const onExternalAbort = () => controller.abort();
+
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timeoutId =
+      timeoutMs > 0 && !externalSignal?.aborted
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : null;
+
     try {
-      return await fetch(input, init);
+      return await fetch(input, { ...init, signal: controller.signal });
     } catch (err) {
-      lastError = err;
-      if (!canRetry || !isTransientNetworkError(err) || attempt === attempts - 1) {
-        throw err;
+      if (timedOut) {
+        const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+        timeoutErr.name = 'TimeoutError';
+        lastError = timeoutErr;
+      } else {
+        lastError = err;
+      }
+      if (externalSignal?.aborted && !timedOut) {
+        throw lastError;
+      }
+      if (!canRetry || !isTransientNetworkError(lastError) || attempt === attempts - 1) {
+        throw lastError;
       }
       const delay = retryDelaysMs[attempt] ?? 1500;
       await new Promise((resolve) => setTimeout(resolve, delay));
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
   throw lastError;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useCallback } from 'react';
 import {
   LayoutDashboard,
   Settings,
@@ -14,16 +14,12 @@ import {
   ChevronRight,
   ExternalLink,
   Power,
-  RotateCcw,
-  Sparkles,
   AlertOctagon,
-  CheckCircle2,
   LogOut,
   UserCog,
   Landmark,
   Wallet,
   Bell,
-  X,
 } from 'lucide-react';
 import {
   GameSession,
@@ -36,27 +32,29 @@ import {
   SystemSettings,
   AdminNavigationTab,
 } from '../../types/bingo';
-import { OverviewTab } from './OverviewTab';
-import { GameSetupTab } from './GameSetupTab';
-import { LiveGameControlTab } from './LiveGameControlTab';
-import { UserManagementTab } from './UserManagementTab';
-import { PlayersCardsTab } from './PlayersCardsTab';
-import { ClaimsMonitoringTab } from './ClaimsMonitoringTab';
-import { WinnersResultsTab } from './WinnersResultsTab';
-import { GameHistoryTab } from './GameHistoryTab';
-import { SettingsPermissionsTab } from './SettingsPermissionsTab';
-import { PaymentSettingsTab } from './PaymentSettingsTab';
-import { WalletManagementTab, type WalletAdminSubTab } from './WalletManagementTab';
-import { AdminNotificationsSection } from './wallet/AdminNotificationsSection';
-import { AuditLogsTab } from './AuditLogsTab';
-import { CardInspectModal } from './CardInspectModal';
-import { BlockCardModal } from './BlockCardModal';
-import { GameRecapModal } from './GameRecapModal';
-import { CertificateExportModal } from './CertificateExportModal';
-import { WinnerCardModal } from '../WinnerCardModal';
+import type { WalletAdminSubTab } from './WalletManagementTab';
 import type { FinancialNotification, NotificationListResponse } from '../../types/wallet';
 import { authFetch, getAuthToken, isTransientNetworkError } from '../../utils/apiClient';
 import { Badge, Button, Dialog, NavItem } from '../ui';
+
+const OverviewTab = lazy(() => import('./OverviewTab').then((m) => ({ default: m.OverviewTab })));
+const GameSetupTab = lazy(() => import('./GameSetupTab').then((m) => ({ default: m.GameSetupTab })));
+const LiveGameControlTab = lazy(() => import('./LiveGameControlTab').then((m) => ({ default: m.LiveGameControlTab })));
+const UserManagementTab = lazy(() => import('./UserManagementTab').then((m) => ({ default: m.UserManagementTab })));
+const PlayersCardsTab = lazy(() => import('./PlayersCardsTab').then((m) => ({ default: m.PlayersCardsTab })));
+const ClaimsMonitoringTab = lazy(() => import('./ClaimsMonitoringTab').then((m) => ({ default: m.ClaimsMonitoringTab })));
+const WinnersResultsTab = lazy(() => import('./WinnersResultsTab').then((m) => ({ default: m.WinnersResultsTab })));
+const GameHistoryTab = lazy(() => import('./GameHistoryTab').then((m) => ({ default: m.GameHistoryTab })));
+const SettingsPermissionsTab = lazy(() => import('./SettingsPermissionsTab').then((m) => ({ default: m.SettingsPermissionsTab })));
+const PaymentSettingsTab = lazy(() => import('./PaymentSettingsTab').then((m) => ({ default: m.PaymentSettingsTab })));
+const WalletManagementTab = lazy(() => import('./WalletManagementTab').then((m) => ({ default: m.WalletManagementTab })));
+const AdminNotificationsSection = lazy(() => import('./wallet/AdminNotificationsSection').then((m) => ({ default: m.AdminNotificationsSection })));
+const AuditLogsTab = lazy(() => import('./AuditLogsTab').then((m) => ({ default: m.AuditLogsTab })));
+const CardInspectModal = lazy(() => import('./CardInspectModal').then((m) => ({ default: m.CardInspectModal })));
+const BlockCardModal = lazy(() => import('./BlockCardModal').then((m) => ({ default: m.BlockCardModal })));
+const GameRecapModal = lazy(() => import('./GameRecapModal').then((m) => ({ default: m.GameRecapModal })));
+const CertificateExportModal = lazy(() => import('./CertificateExportModal').then((m) => ({ default: m.CertificateExportModal })));
+const WinnerCardModal = lazy(() => import('../WinnerCardModal').then((m) => ({ default: m.WinnerCardModal })));
 
 interface AdminDashboardProps {
   currentUser: User | null;
@@ -194,7 +192,7 @@ export function AdminDashboard({
   };
 
   // Fetch admin resources
-  const fetchAllAdminData = async () => {
+  const fetchAllAdminData = useCallback(async () => {
     if (!currentUser?.id || !getAuthToken()) return;
     try {
       const [cardsRes, playersRes, claimsRes, logsRes, histRes, settingsRes] = await Promise.all([
@@ -217,29 +215,42 @@ export function AdminDashboard({
         console.error('Error fetching admin data:', err);
       }
     }
-  };
+  }, [currentUser?.id]);
+
+  const adminSseConnectedRef = useRef<boolean>(false);
 
   useEffect(() => {
-    fetchAllAdminData();
-    const interval = setInterval(fetchAllAdminData, 6000);
+    void fetchAllAdminData();
+    const interval = setInterval(() => {
+      // When SSE pushes live state changes, reconcile less aggressively
+      if (!adminSseConnectedRef.current || activeTab === 'players-cards' || activeTab === 'claims' || activeTab === 'overview') {
+        void fetchAllAdminData();
+      }
+    }, adminSseConnectedRef.current ? 15000 : 10000);
     return () => clearInterval(interval);
-  }, [currentUser]);
+  }, [fetchAllAdminData, activeTab]);
 
-  // Real-time ticketed SSE + polling fallback for Admin Financial Alerts (strictly admin role)
+  // Real-time ticketed SSE + fallback polling for Admin Alerts & live claim/card refreshes
   useEffect(() => {
-    if (!currentUser?.id || !isAdminUser || !getAuthToken()) {
+    if (!currentUser?.id || !getAuthToken()) {
       setAdminAlerts([]);
       setAdminAlertsUnreadCount(0);
       return;
     }
 
-    void fetchAdminNotifications();
-    const poll = setInterval(() => {
+    if (isAdminUser) {
       void fetchAdminNotifications();
-    }, 12000);
+    }
+    const poll = setInterval(() => {
+      if (isAdminUser && !adminSseConnectedRef.current) {
+        void fetchAdminNotifications();
+      }
+    }, 25000);
 
     let sse: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
+    let backoffMs = 2000;
 
     const connectAdminAlertsSse = async () => {
       try {
@@ -249,28 +260,59 @@ export function AdminDashboard({
         if (!ticketData?.ticket || cancelled) return;
 
         sse = new EventSource(`/api/game/events?ticket=${encodeURIComponent(ticketData.ticket)}`);
-        sse.addEventListener('ADMIN_FINANCIAL_ALERT', (e: MessageEvent) => {
-          try {
-            const alertData: FinancialNotification = JSON.parse(e.data);
-            if (!alertData || !alertData.id) return;
-            setAdminAlerts((prev) => {
-              if (prev.some((existing) => existing.id === alertData.id)) return prev;
-              setAdminAlertsUnreadCount((c) => c + (alertData.isRead ? 0 : 1));
-              return [alertData, ...prev].slice(0, 120);
-            });
-          } catch {}
-        });
-      } catch {}
+        sse.onopen = () => {
+          adminSseConnectedRef.current = true;
+          backoffMs = 2000;
+        };
+        if (isAdminUser) {
+          sse.addEventListener('ADMIN_FINANCIAL_ALERT', (e: MessageEvent) => {
+            try {
+              const alertData: FinancialNotification = JSON.parse(e.data);
+              if (!alertData || !alertData.id) return;
+              setAdminAlerts((prev) => {
+                if (prev.some((existing) => existing.id === alertData.id)) return prev;
+                setAdminAlertsUnreadCount((c) => c + (alertData.isRead ? 0 : 1));
+                return [alertData, ...prev].slice(0, 120);
+              });
+            } catch {}
+          });
+        }
+        const refreshOnAdminEvent = () => {
+          void fetchAllAdminData();
+        };
+        sse.addEventListener('CLAIM_SUBMITTED', refreshOnAdminEvent);
+        sse.addEventListener('CLAIM_UPDATED', refreshOnAdminEvent);
+        sse.addEventListener('CARD_REGISTERED', refreshOnAdminEvent);
+        sse.addEventListener('CARD_DELETED', refreshOnAdminEvent);
+        sse.addEventListener('CARD_BLOCKED', refreshOnAdminEvent);
+        sse.addEventListener('WINNER_CONFIRMED', refreshOnAdminEvent);
+        sse.onerror = () => {
+          adminSseConnectedRef.current = false;
+          if (sse) sse.close();
+          if (!reconnectTimer && !cancelled) {
+            const wait = backoffMs;
+            backoffMs = Math.min(15000, backoffMs * 2);
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              void connectAdminAlertsSse();
+            }, wait);
+          }
+        };
+      } catch {
+        adminSseConnectedRef.current = false;
+      }
     };
 
     void connectAdminAlertsSse();
 
     return () => {
       cancelled = true;
+      adminSseConnectedRef.current = false;
       clearInterval(poll);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (sse) sse.close();
     };
-  }, [currentUser?.id, isAdminUser]);
+  }, [currentUser?.id, isAdminUser, fetchAllAdminData]);
 
   // REQUIREMENT 7: Global Stop Bingo Action (Header Big Button)
   const handleStopBingoService = async () => {
@@ -1053,185 +1095,205 @@ export function AdminDashboard({
 
           {/* Tab Viewport */}
           <main className="flex-1 overflow-y-auto admin-scrollbar p-4 sm:p-6 lg:p-8">
-            {activeTab === 'overview' && (
-              <OverviewTab
-                game={game}
-                auditLogs={auditLogs}
-                registeredCardsCount={registeredCardsCount}
-                totalCardsCount={totalCardsCount}
-                pendingClaimsCount={pendingClaimsCount}
-                onNavigate={(t) => setActiveTab(t)}
-                onStartGame={handleStartGame}
-                onPauseGame={handlePauseGame}
-                onResumeGame={handleResumeGame}
-                onStopGameRound={handleStopGameRound}
-                onOpenRegistration={handleOpenRegistration}
-                onCloseRegistration={handleCloseRegistration}
-                onCallNumber={() => handleCallNumber()}
-                onToggleAutoCall={handleToggleAutoCall}
-                onToggleRegistration={handleToggleRegistration}
-                onResetGame={() => handleResetGame()}
-                countdownSeconds={countdownSeconds}
-                claimWindowSeconds={claimWindowSeconds}
-              />
-            )}
+            <Suspense
+              fallback={
+                <div className="p-8 text-center text-xs text-[#737370] bg-white rounded-xl border border-[#e5e5e3]">
+                  Loading module...
+                </div>
+              }
+            >
+              {activeTab === 'overview' && (
+                <OverviewTab
+                  game={game}
+                  auditLogs={auditLogs}
+                  registeredCardsCount={registeredCardsCount}
+                  totalCardsCount={totalCardsCount}
+                  pendingClaimsCount={pendingClaimsCount}
+                  onNavigate={(t) => setActiveTab(t)}
+                  onStartGame={handleStartGame}
+                  onPauseGame={handlePauseGame}
+                  onResumeGame={handleResumeGame}
+                  onStopGameRound={handleStopGameRound}
+                  onOpenRegistration={handleOpenRegistration}
+                  onCloseRegistration={handleCloseRegistration}
+                  onCallNumber={() => handleCallNumber()}
+                  onToggleAutoCall={handleToggleAutoCall}
+                  onToggleRegistration={handleToggleRegistration}
+                  onResetGame={() => handleResetGame()}
+                  countdownSeconds={countdownSeconds}
+                  claimWindowSeconds={claimWindowSeconds}
+                />
+              )}
 
-            {activeTab === 'setup' && (
-              <GameSetupTab
-                game={game}
-                onSaveSetup={handleSaveSetup}
-                onResetGame={handleResetGame}
-                onOpenRegistration={handleOpenRegistration}
-                onCloseRegistration={handleCloseRegistration}
-              />
-            )}
+              {activeTab === 'setup' && (
+                <GameSetupTab
+                  game={game}
+                  onSaveSetup={handleSaveSetup}
+                  onResetGame={handleResetGame}
+                  onOpenRegistration={handleOpenRegistration}
+                  onCloseRegistration={handleCloseRegistration}
+                />
+              )}
 
-            {activeTab === 'live-control' && (
-              <LiveGameControlTab
-                game={game}
-                countdownSeconds={countdownSeconds}
-                claimWindowSeconds={claimWindowSeconds}
-                onStartGame={handleStartGame}
-                onPauseGame={handlePauseGame}
-                onResumeGame={handleResumeGame}
-                onStopGameRound={handleStopGameRound}
-                onOpenRegistration={handleOpenRegistration}
-                onCloseRegistration={handleCloseRegistration}
-                onCallNumber={handleCallNumber}
-                onToggleAutoCall={handleToggleAutoCall}
-                onCancelGame={handleCancelGame}
-                onResetGame={handleResetGame}
-              />
-            )}
+              {activeTab === 'live-control' && (
+                <LiveGameControlTab
+                  game={game}
+                  countdownSeconds={countdownSeconds}
+                  claimWindowSeconds={claimWindowSeconds}
+                  onStartGame={handleStartGame}
+                  onPauseGame={handlePauseGame}
+                  onResumeGame={handleResumeGame}
+                  onStopGameRound={handleStopGameRound}
+                  onOpenRegistration={handleOpenRegistration}
+                  onCloseRegistration={handleCloseRegistration}
+                  onCallNumber={handleCallNumber}
+                  onToggleAutoCall={handleToggleAutoCall}
+                  onCancelGame={handleCancelGame}
+                  onResetGame={handleResetGame}
+                />
+              )}
 
-            {activeTab === 'users' && (
-              <UserManagementTab
-                users={players}
-                currentUser={currentUser}
-                onRefresh={fetchAllAdminData}
-              />
-            )}
+              {activeTab === 'users' && (
+                <UserManagementTab
+                  users={players}
+                  currentUser={currentUser}
+                  onRefresh={fetchAllAdminData}
+                />
+              )}
 
-            {activeTab === 'players-cards' && (
-              <PlayersCardsTab
-                players={players}
-                cards={cards}
-                onInspectCard={(card) => setInspectingCard(card)}
-                onBlockCard={(cardId) => setBlockingCardId(cardId)}
-                onUnblockCard={handleUnblockCard}
-                onRefresh={fetchAllAdminData}
-              />
-            )}
+              {activeTab === 'players-cards' && (
+                <PlayersCardsTab
+                  players={players}
+                  cards={cards}
+                  onInspectCard={(card) => setInspectingCard(card)}
+                  onBlockCard={(cardId) => setBlockingCardId(cardId)}
+                  onUnblockCard={handleUnblockCard}
+                  onRefresh={fetchAllAdminData}
+                />
+              )}
 
-            {activeTab === 'claims' && (
-              <ClaimsMonitoringTab
-                claims={claims}
-                game={game}
-                onApproveClaim={handleApproveClaim}
-                onRejectClaim={handleRejectClaim}
-                onConfirmWinner={handleConfirmWinner}
-                onFinalizeGame={handleFinalizeGame}
-                onResolveClaim={handleResolveClaim}
-                claimWindowSeconds={claimWindowSeconds}
-                onInspectCard={(cardId) => {
-                  const card = cards.find((c) => c.id === cardId);
-                  if (card) setInspectingCard(card);
-                }}
-              />
-            )}
+              {activeTab === 'claims' && (
+                <ClaimsMonitoringTab
+                  claims={claims}
+                  game={game}
+                  onApproveClaim={handleApproveClaim}
+                  onRejectClaim={handleRejectClaim}
+                  onConfirmWinner={handleConfirmWinner}
+                  onFinalizeGame={handleFinalizeGame}
+                  onResolveClaim={handleResolveClaim}
+                  claimWindowSeconds={claimWindowSeconds}
+                  onInspectCard={(cardId) => {
+                    const card = cards.find((c) => c.id === cardId);
+                    if (card) setInspectingCard(card);
+                  }}
+                />
+              )}
 
-            {activeTab === 'winners' && (
-              <WinnersResultsTab
-                winners={game?.winners || []}
-                totalPrizePool={game?.totalPrizePool || 0}
-                onInspectWinnerCard={(w) => setInspectingWinner(w)}
-                onExportCertificate={(w) => setCertWinner(w)}
-              />
-            )}
+              {activeTab === 'winners' && (
+                <WinnersResultsTab
+                  winners={game?.winners || []}
+                  totalPrizePool={game?.totalPrizePool || 0}
+                  onInspectWinnerCard={(w) => setInspectingWinner(w)}
+                  onExportCertificate={(w) => setCertWinner(w)}
+                />
+              )}
 
-            {activeTab === 'history' && (
-              <GameHistoryTab
-                history={history}
-                onViewRecap={(h) => setRecapGame(h)}
-              />
-            )}
+              {activeTab === 'history' && (
+                <GameHistoryTab
+                  history={history}
+                  onViewRecap={(h) => setRecapGame(h)}
+                />
+              )}
 
-            {activeTab === 'wallet' && currentUser?.role === 'admin' && (
-              <WalletManagementTab
-                currentUser={currentUser}
-                onRefreshParent={() => {
-                  fetchAllAdminData();
-                  onRefreshGame();
-                  void fetchAdminNotifications();
-                }}
-                adminNotifications={adminAlerts}
-                adminUnreadCount={adminAlertsUnreadCount}
-                adminNotificationsLoading={adminAlertsLoading}
-                onRefreshNotifications={() => void fetchAdminNotifications()}
-                onMarkNotificationRead={(id) => void handleMarkAdminAlertRead(id)}
-                onMarkAllNotificationsRead={() => void handleMarkAllAdminAlertsRead()}
-                requestedSubTab={walletRequestedSubTab}
-                onClearRequestedSubTab={() => setWalletRequestedSubTab(null)}
-              />
-            )}
+              {activeTab === 'wallet' && currentUser?.role === 'admin' && (
+                <WalletManagementTab
+                  currentUser={currentUser}
+                  onRefreshParent={() => {
+                    fetchAllAdminData();
+                    onRefreshGame();
+                    void fetchAdminNotifications();
+                  }}
+                  adminNotifications={adminAlerts}
+                  adminUnreadCount={adminAlertsUnreadCount}
+                  adminNotificationsLoading={adminAlertsLoading}
+                  onRefreshNotifications={() => void fetchAdminNotifications()}
+                  onMarkNotificationRead={(id) => void handleMarkAdminAlertRead(id)}
+                  onMarkAllNotificationsRead={() => void handleMarkAllAdminAlertsRead()}
+                  requestedSubTab={walletRequestedSubTab}
+                  onClearRequestedSubTab={() => setWalletRequestedSubTab(null)}
+                />
+              )}
 
-            {activeTab === 'payment-settings' && (
-              <PaymentSettingsTab currentUser={currentUser} />
-            )}
+              {activeTab === 'payment-settings' && (
+                <PaymentSettingsTab currentUser={currentUser} />
+              )}
 
-            {activeTab === 'settings' && (
-              <SettingsPermissionsTab
-                settings={systemSettings}
-                onUpdateSettings={handleUpdateSettings}
-                currentUser={currentUser}
-              />
-            )}
+              {activeTab === 'settings' && (
+                <SettingsPermissionsTab
+                  settings={systemSettings}
+                  onUpdateSettings={handleUpdateSettings}
+                  currentUser={currentUser}
+                />
+              )}
 
-            {activeTab === 'audit-logs' && (
-              <AuditLogsTab logs={auditLogs} />
-            )}
+              {activeTab === 'audit-logs' && (
+                <AuditLogsTab logs={auditLogs} />
+              )}
+            </Suspense>
           </main>
         </div>
       </div>
 
-      {/* Admin Modals */}
-      <CardInspectModal
-        card={inspectingCard}
-        calledNumbers={game?.calledNumbers || []}
-        onClose={() => setInspectingCard(null)}
-        onBlockCard={(cardId) => handleBlockCard(cardId, 'Administrative action')}
-        onUnblockCard={(cardId) => handleUnblockCard(cardId)}
-      />
+      {/* Admin Modals (Lazily loaded when triggered) */}
+      <Suspense fallback={null}>
+        {inspectingCard && (
+          <CardInspectModal
+            card={inspectingCard}
+            calledNumbers={game?.calledNumbers || []}
+            onClose={() => setInspectingCard(null)}
+            onBlockCard={(cardId) => handleBlockCard(cardId, 'Administrative action')}
+            onUnblockCard={(cardId) => handleUnblockCard(cardId)}
+          />
+        )}
 
-      <BlockCardModal
-        cardId={blockingCardId}
-        isOpen={Boolean(blockingCardId)}
-        onClose={() => setBlockingCardId(null)}
-        onConfirmBlock={(cardId, reason) => {
-          handleBlockCard(cardId, reason);
-          setBlockingCardId(null);
-        }}
-      />
+        {blockingCardId && (
+          <BlockCardModal
+            cardId={blockingCardId}
+            isOpen={Boolean(blockingCardId)}
+            onClose={() => setBlockingCardId(null)}
+            onConfirmBlock={(cardId, reason) => {
+              handleBlockCard(cardId, reason);
+              setBlockingCardId(null);
+            }}
+          />
+        )}
 
-      <GameRecapModal
-        game={recapGame}
-        isOpen={Boolean(recapGame)}
-        onClose={() => setRecapGame(null)}
-      />
+        {recapGame && (
+          <GameRecapModal
+            game={recapGame}
+            isOpen={Boolean(recapGame)}
+            onClose={() => setRecapGame(null)}
+          />
+        )}
 
-      <CertificateExportModal
-        winner={certWinner}
-        isOpen={Boolean(certWinner)}
-        onClose={() => setCertWinner(null)}
-      />
+        {certWinner && (
+          <CertificateExportModal
+            winner={certWinner}
+            isOpen={Boolean(certWinner)}
+            onClose={() => setCertWinner(null)}
+          />
+        )}
 
-      <WinnerCardModal
-        winner={inspectingWinner}
-        onClose={() => setInspectingWinner(null)}
-      />
+        {inspectingWinner && (
+          <WinnerCardModal
+            winner={inspectingWinner}
+            onClose={() => setInspectingWinner(null)}
+          />
+        )}
+      </Suspense>
 
       {/* Admin Financial Alerts Notification Center Modal */}
-      {isAdminUser && (
+      {isAdminUser && isAdminAlertsModalOpen && (
         <Dialog
           isOpen={isAdminAlertsModalOpen}
           onClose={() => setIsAdminAlertsModalOpen(false)}
@@ -1240,19 +1302,21 @@ export function AdminDashboard({
           headerIcon={<Bell className="w-4 h-4" />}
         >
           <div className="p-4 sm:p-5 bg-[var(--bg-canvas)]">
-            <AdminNotificationsSection
-              notifications={adminAlerts}
-              unreadCount={adminAlertsUnreadCount}
-              loading={adminAlertsLoading}
-              onRefresh={() => void fetchAdminNotifications()}
-              onMarkRead={(id) => void handleMarkAdminAlertRead(id)}
-              onMarkAllRead={() => void handleMarkAllAdminAlertsRead()}
-              onNavigateWalletSubTab={(target) => {
-                setIsAdminAlertsModalOpen(false);
-                setActiveTab('wallet');
-                setWalletRequestedSubTab(target);
-              }}
-            />
+            <Suspense fallback={<div className="p-6 text-center text-xs text-[#737370]">Loading alerts...</div>}>
+              <AdminNotificationsSection
+                notifications={adminAlerts}
+                unreadCount={adminAlertsUnreadCount}
+                loading={adminAlertsLoading}
+                onRefresh={() => void fetchAdminNotifications()}
+                onMarkRead={(id) => void handleMarkAdminAlertRead(id)}
+                onMarkAllRead={() => void handleMarkAllAdminAlertsRead()}
+                onNavigateWalletSubTab={(target) => {
+                  setIsAdminAlertsModalOpen(false);
+                  setActiveTab('wallet');
+                  setWalletRequestedSubTab(target);
+                }}
+              />
+            </Suspense>
           </div>
         </Dialog>
       )}

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db, DbUserRow, hashPassword, minorToEtb, roundMoney } from '../db/sqlite';
+import { db, type DbUserRow, hashPassword, minorToEtb, roundMoney } from '../db/sqlite.ts';
 
 const configuredSecret = (process.env.AUTH_TOKEN_SECRET || '').trim();
 const isProdEnv = process.env.NODE_ENV === 'production';

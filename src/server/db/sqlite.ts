@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runMigrations, type MigrationRunSummary } from './migrations';
+import { runMigrations, type MigrationRunSummary } from './migrations.ts';
 
 export interface DbUserRow {
   id: string;

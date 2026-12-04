@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
-import { db } from '../db/sqlite';
+import { db } from '../db/sqlite.ts';
 import type {
   FinancialNotification,
   NotificationAudience,
   NotificationCategory,
   NotificationListResponse,
   NotificationSeverity,
-} from '../../types/wallet';
+} from '../../types/wallet.ts';
 
 export interface CreateNotificationInput {
   audience: NotificationAudience;

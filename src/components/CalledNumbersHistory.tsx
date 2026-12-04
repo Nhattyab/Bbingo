@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { BingoBall } from '../types/bingo';
 import { COLUMN_COLORS } from '../utils/bingoRules';
 import { useLanguage } from '../context/LanguageContext';
@@ -10,13 +10,13 @@ interface CalledNumbersHistoryProps {
   onSelectBall?: (ball: BingoBall) => void;
 }
 
-export const CalledNumbersHistory: React.FC<CalledNumbersHistoryProps> = ({
+export const CalledNumbersHistory: React.FC<CalledNumbersHistoryProps> = React.memo(({
   calledNumbers,
   selectedNumber,
   onSelectBall,
 }) => {
   const { language, t } = useLanguage();
-  const reversed = [...calledNumbers].reverse();
+  const reversed = useMemo(() => [...calledNumbers].reverse(), [calledNumbers]);
 
   if (calledNumbers.length === 0) {
     return (
@@ -137,4 +137,4 @@ export const CalledNumbersHistory: React.FC<CalledNumbersHistoryProps> = ({
       </div>
     </Card>
   );
-};
+});

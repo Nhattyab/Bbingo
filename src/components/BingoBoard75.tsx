@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { BingoBall, BingoColumn } from '../types/bingo';
 import { COLUMN_COLORS } from '../utils/bingoRules';
 import { useLanguage } from '../context/LanguageContext';
@@ -15,21 +15,24 @@ interface BingoBoard75Props {
   autoCallActive?: boolean;
 }
 
-const COLUMNS: { col: BingoColumn; start: number; end: number }[] = [
-  { col: 'B', start: 1, end: 15 },
-  { col: 'I', start: 16, end: 30 },
-  { col: 'N', start: 31, end: 45 },
-  { col: 'G', start: 46, end: 60 },
-  { col: 'O', start: 61, end: 75 },
+const COLUMNS: { col: BingoColumn; numbers: number[] }[] = [
+  { col: 'B', numbers: Array.from({ length: 15 }, (_, i) => i + 1) },
+  { col: 'I', numbers: Array.from({ length: 15 }, (_, i) => i + 16) },
+  { col: 'N', numbers: Array.from({ length: 15 }, (_, i) => i + 31) },
+  { col: 'G', numbers: Array.from({ length: 15 }, (_, i) => i + 46) },
+  { col: 'O', numbers: Array.from({ length: 15 }, (_, i) => i + 61) },
 ];
 
-export const BingoBoard75: React.FC<BingoBoard75Props> = ({
+export const BingoBoard75: React.FC<BingoBoard75Props> = React.memo(({
   calledNumbers,
   latestBall,
   onNumberClick,
 }) => {
   const { t } = useLanguage();
-  const calledSet = new Set(calledNumbers.map((b) => b.number));
+  const calledSet = useMemo(
+    () => new Set(calledNumbers.map((b) => b.number)),
+    [calledNumbers]
+  );
   const latestNum = latestBall?.number;
 
   return (
@@ -44,10 +47,8 @@ export const BingoBoard75: React.FC<BingoBoard75Props> = ({
       </div>
 
       <div className="space-y-1.5 w-full min-w-0">
-        {COLUMNS.map(({ col, start, end }) => {
+        {COLUMNS.map(({ col, numbers }) => {
           const colTheme = COLUMN_COLORS[col];
-          const numbers: number[] = [];
-          for (let i = start; i <= end; i++) numbers.push(i);
 
           return (
             <div key={col} className="flex items-center gap-1.5 w-full min-w-0">
@@ -89,4 +90,4 @@ export const BingoBoard75: React.FC<BingoBoard75Props> = ({
       </div>
     </div>
   );
-};
+});

@@ -18,11 +18,11 @@ import {
   listDatabaseBackups,
   getDatabaseMetadata,
   resolveDatabasePath,
-} from './src/server/db/sqlite';
+} from './src/server/db/sqlite.ts';
 import {
   authenticateRequest,
   requireHostOrAdminAuth,
-} from './src/server/auth/middleware';
+} from './src/server/auth/middleware.ts';
 import {
   getUserByIdentifier,
   getUserById,
@@ -36,13 +36,13 @@ import {
   consumePasswordResetToken,
   issueSseTicket,
   verifySseTicket,
-} from './src/server/auth/authService';
+} from './src/server/auth/authService.ts';
 import {
   adminWalletService,
   AdminWalletError,
   validateWithdrawalDestination,
-} from './src/server/wallet/adminWalletService';
-import { recordPaymentAuditEvent } from './src/server/wallet/paymentAuditService';
+} from './src/server/wallet/adminWalletService.ts';
+import { recordPaymentAuditEvent } from './src/server/wallet/paymentAuditService.ts';
 import {
   listAdminNotifications,
   listPlayerNotifications,
@@ -52,8 +52,8 @@ import {
   markPlayerNotificationRead,
   safeEmitFinancialNotification,
   setNotificationBroadcaster,
-} from './src/server/wallet/notificationService';
-import type { DepositProvider, FinancialNotification, FinancialReportPeriod } from './src/types/wallet';
+} from './src/server/wallet/notificationService.ts';
+import type { DepositProvider, FinancialNotification, FinancialReportPeriod } from './src/types/wallet.ts';
 export type BingoColumn = 'B' | 'I' | 'N' | 'G' | 'O';
 
 export interface BingoBall {

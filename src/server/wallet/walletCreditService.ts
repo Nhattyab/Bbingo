@@ -6,7 +6,7 @@ import {
   type TelebirrDepositRow,
   type WalletLedgerRow,
   type WalletUpdateHook,
-} from './walletService';
+} from './walletService.ts';
 
 export type {
   LedgerDirection,
