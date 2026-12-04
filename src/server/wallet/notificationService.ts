@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { db } from '../db/sqlite.ts';
 import type {
   FinancialNotification,
@@ -66,6 +67,75 @@ function mapNotificationRow(row: any): FinancialNotification {
   };
 }
 
+interface CachedNotificationStmts {
+  checkUser: Database.Statement;
+  insertNotification: Database.Statement;
+  selectById: Database.Statement;
+  unreadPlayerCount: Database.Statement;
+  unreadAdminCount: Database.Statement;
+  selectPlayerById: Database.Statement;
+  markPlayerRead: Database.Statement;
+  markAllPlayerRead: Database.Statement;
+  selectAdminById: Database.Statement;
+  markAdminRead: Database.Statement;
+  markAllAdminRead: Database.Statement;
+}
+
+let cachedNotificationDb: Database.Database | null = null;
+let cachedNotificationStmts: CachedNotificationStmts | null = null;
+
+function getNotificationStmts(): CachedNotificationStmts {
+  if (cachedNotificationStmts && cachedNotificationDb === db) {
+    return cachedNotificationStmts;
+  }
+  cachedNotificationDb = db;
+  cachedNotificationStmts = {
+    checkUser: db.prepare('SELECT id FROM users WHERE id = ?'),
+    insertNotification: db.prepare(
+      `INSERT OR IGNORE INTO notifications (
+        id, audience, recipient_user_id, category, event_type, severity,
+        title, message, amount_etb, currency, related_entity_type, related_entity_id,
+        reference_id, metadata_json, dedupe_key, is_read, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    ),
+    selectById: db.prepare('SELECT * FROM notifications WHERE id = ?'),
+    unreadPlayerCount: db.prepare(
+      `SELECT COUNT(*) AS cnt FROM notifications
+       WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
+    ),
+    unreadAdminCount: db.prepare(
+      `SELECT COUNT(*) AS cnt FROM notifications
+       WHERE audience = 'admin' AND is_read = 0`
+    ),
+    selectPlayerById: db.prepare(
+      `SELECT * FROM notifications
+       WHERE id = ? AND audience = 'player' AND recipient_user_id = ?`
+    ),
+    markPlayerRead: db.prepare(
+      `UPDATE notifications
+       SET is_read = 1, read_at = ?, read_by = ?
+       WHERE id = ? AND audience = 'player' AND recipient_user_id = ?`
+    ),
+    markAllPlayerRead: db.prepare(
+      `UPDATE notifications
+       SET is_read = 1, read_at = ?, read_by = ?
+       WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
+    ),
+    selectAdminById: db.prepare("SELECT * FROM notifications WHERE id = ? AND audience = 'admin'"),
+    markAdminRead: db.prepare(
+      `UPDATE notifications
+       SET is_read = 1, read_at = ?, read_by = ?
+       WHERE id = ? AND audience = 'admin'`
+    ),
+    markAllAdminRead: db.prepare(
+      `UPDATE notifications
+       SET is_read = 1, read_at = ?, read_by = ?
+       WHERE audience = 'admin' AND is_read = 0`
+    ),
+  };
+  return cachedNotificationStmts;
+}
+
 export function createFinancialNotification(
   input: CreateNotificationInput
 ): { created: boolean; notification: FinancialNotification | null } {
@@ -75,9 +145,11 @@ export function createFinancialNotification(
     return { created: false, notification: null };
   }
 
+  const stmts = getNotificationStmts();
+
   // Ensure recipient exists before inserting FK-constrained player notification
   if (audience === 'player' && recipientUserId) {
-    const exists = db.prepare('SELECT id FROM users WHERE id = ?').get(recipientUserId);
+    const exists = stmts.checkUser.get(recipientUserId);
     if (!exists) {
       return { created: false, notification: null };
     }
@@ -91,39 +163,31 @@ export function createFinancialNotification(
       ? Math.round(Number(input.amountETB) * 100) / 100
       : null;
 
-  const info = db
-    .prepare(
-      `INSERT OR IGNORE INTO notifications (
-        id, audience, recipient_user_id, category, event_type, severity,
-        title, message, amount_etb, currency, related_entity_type, related_entity_id,
-        reference_id, metadata_json, dedupe_key, is_read, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    )
-    .run(
-      id,
-      audience,
-      recipientUserId,
-      input.category,
-      input.eventType,
-      input.severity,
-      input.title.trim(),
-      input.message.trim(),
-      amountVal,
-      input.currency || 'ETB',
-      input.relatedEntityType ?? null,
-      input.relatedEntityId ?? null,
-      input.referenceId ?? null,
-      input.metadata ? JSON.stringify(input.metadata) : null,
-      cleanDedupeKey,
-      now
-    );
+  const info = stmts.insertNotification.run(
+    id,
+    audience,
+    recipientUserId,
+    input.category,
+    input.eventType,
+    input.severity,
+    input.title.trim(),
+    input.message.trim(),
+    amountVal,
+    input.currency || 'ETB',
+    input.relatedEntityType ?? null,
+    input.relatedEntityId ?? null,
+    input.referenceId ?? null,
+    input.metadata ? JSON.stringify(input.metadata) : null,
+    cleanDedupeKey,
+    now
+  );
 
   if (info.changes === 0) {
     // Deduplicated — do not re-broadcast duplicate notification
     return { created: false, notification: null };
   }
 
-  const row = db.prepare('SELECT * FROM notifications WHERE id = ?').get(id);
+  const row = stmts.selectById.get(id);
   if (!row) {
     return { created: false, notification: null };
   }
@@ -184,12 +248,7 @@ export function listPlayerNotifications(
     .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${whereSql}`)
     .get(...params) as { cnt: number };
 
-  const unreadRow = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM notifications
-       WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
-    )
-    .get(userId) as { cnt: number };
+  const unreadRow = getNotificationStmts().unreadPlayerCount.get(userId) as { cnt: number };
 
   return {
     notifications: rows.map(mapNotificationRow),
@@ -202,20 +261,11 @@ export function markPlayerNotificationRead(
   userId: string,
   notificationId: string
 ): { found: boolean; notification: FinancialNotification | null; unreadCount: number } {
-  const existing = db
-    .prepare(
-      `SELECT * FROM notifications
-       WHERE id = ? AND audience = 'player' AND recipient_user_id = ?`
-    )
-    .get(notificationId, userId) as any;
+  const stmts = getNotificationStmts();
+  const existing = stmts.selectPlayerById.get(notificationId, userId) as any;
 
   if (!existing) {
-    const unreadRow = db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM notifications
-         WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
-      )
-      .get(userId) as { cnt: number };
+    const unreadRow = stmts.unreadPlayerCount.get(userId) as { cnt: number };
     return {
       found: false,
       notification: null,
@@ -225,20 +275,11 @@ export function markPlayerNotificationRead(
 
   if (Number(existing.is_read) === 0) {
     const now = Date.now();
-    db.prepare(
-      `UPDATE notifications
-       SET is_read = 1, read_at = ?, read_by = ?
-       WHERE id = ? AND audience = 'player' AND recipient_user_id = ?`
-    ).run(now, userId, notificationId, userId);
+    stmts.markPlayerRead.run(now, userId, notificationId, userId);
   }
 
-  const updated = db.prepare('SELECT * FROM notifications WHERE id = ?').get(notificationId);
-  const unreadRow = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM notifications
-       WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
-    )
-    .get(userId) as { cnt: number };
+  const updated = stmts.selectById.get(notificationId);
+  const unreadRow = stmts.unreadPlayerCount.get(userId) as { cnt: number };
 
   return {
     found: true,
@@ -249,13 +290,7 @@ export function markPlayerNotificationRead(
 
 export function markAllPlayerNotificationsRead(userId: string): { updatedCount: number; unreadCount: number } {
   const now = Date.now();
-  const info = db
-    .prepare(
-      `UPDATE notifications
-       SET is_read = 1, read_at = ?, read_by = ?
-       WHERE audience = 'player' AND recipient_user_id = ? AND is_read = 0`
-    )
-    .run(now, userId, userId);
+  const info = getNotificationStmts().markAllPlayerRead.run(now, userId, userId);
 
   return {
     updatedCount: Number(info.changes ?? 0),
@@ -310,12 +345,7 @@ export function listAdminNotifications(options?: {
     .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE ${whereSql}`)
     .get(...params) as { cnt: number };
 
-  const unreadRow = db
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM notifications
-       WHERE audience = 'admin' AND is_read = 0`
-    )
-    .get() as { cnt: number };
+  const unreadRow = getNotificationStmts().unreadAdminCount.get() as { cnt: number };
 
   return {
     notifications: rows.map(mapNotificationRow),
@@ -328,14 +358,11 @@ export function markAdminNotificationRead(
   adminId: string,
   notificationId: string
 ): { found: boolean; notification: FinancialNotification | null; unreadCount: number } {
-  const existing = db
-    .prepare("SELECT * FROM notifications WHERE id = ? AND audience = 'admin'")
-    .get(notificationId) as any;
+  const stmts = getNotificationStmts();
+  const existing = stmts.selectAdminById.get(notificationId) as any;
 
   if (!existing) {
-    const unreadRow = db
-      .prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE audience = 'admin' AND is_read = 0")
-      .get() as { cnt: number };
+    const unreadRow = stmts.unreadAdminCount.get() as { cnt: number };
     return {
       found: false,
       notification: null,
@@ -345,17 +372,11 @@ export function markAdminNotificationRead(
 
   if (Number(existing.is_read) === 0) {
     const now = Date.now();
-    db.prepare(
-      `UPDATE notifications
-       SET is_read = 1, read_at = ?, read_by = ?
-       WHERE id = ? AND audience = 'admin'`
-    ).run(now, adminId, notificationId);
+    stmts.markAdminRead.run(now, adminId, notificationId);
   }
 
-  const updated = db.prepare('SELECT * FROM notifications WHERE id = ?').get(notificationId);
-  const unreadRow = db
-    .prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE audience = 'admin' AND is_read = 0")
-    .get() as { cnt: number };
+  const updated = stmts.selectById.get(notificationId);
+  const unreadRow = stmts.unreadAdminCount.get() as { cnt: number };
 
   return {
     found: true,
@@ -366,13 +387,7 @@ export function markAdminNotificationRead(
 
 export function markAllAdminNotificationsRead(adminId: string): { updatedCount: number; unreadCount: number } {
   const now = Date.now();
-  const info = db
-    .prepare(
-      `UPDATE notifications
-       SET is_read = 1, read_at = ?, read_by = ?
-       WHERE audience = 'admin' AND is_read = 0`
-    )
-    .run(now, adminId);
+  const info = getNotificationStmts().markAllAdminRead.run(now, adminId);
 
   return {
     updatedCount: Number(info.changes ?? 0),

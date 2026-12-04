@@ -5,14 +5,18 @@ import type { Request, Response } from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'node:zlib';
 import crypto from 'crypto';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'url';
 import {
   initDatabase,
   db as sqliteDb,
   minorToEtb,
   hashPassword,
+  hashPasswordAsync,
   verifyPassword,
+  verifyPasswordAsync,
   createDatabaseBackup,
   verifyDatabaseIntegrity,
   listDatabaseBackups,
@@ -32,10 +36,13 @@ import {
   recordFailedLoginAttempt,
   resetFailedLoginAttempts,
   updateUserPasswordAndRevokeSessions,
+  updateUserPasswordAndRevokeSessionsAsync,
   createPasswordResetToken,
   consumePasswordResetToken,
   issueSseTicket,
   verifySseTicket,
+  getActiveSessionCount,
+  cleanupExpiredSessions,
 } from './src/server/auth/authService.ts';
 import {
   adminWalletService,
@@ -53,6 +60,18 @@ import {
   safeEmitFinancialNotification,
   setNotificationBroadcaster,
 } from './src/server/wallet/notificationService.ts';
+import {
+  decrementActiveRequests,
+  getMetricsSnapshot,
+  incrementActiveRequests,
+  measureDbOp,
+  recordDiskCoalesce,
+  recordDiskFlush,
+  recordHttpRequest,
+  recordSseBroadcast,
+  recordSseConnect,
+  recordSseDrop,
+} from './src/server/monitoring/metrics.ts';
 import type { DepositProvider, FinancialNotification, FinancialReportPeriod } from './src/types/wallet.ts';
 export type BingoColumn = 'B' | 'I' | 'N' | 'G' | 'O';
 
@@ -578,6 +597,8 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 const args = process.argv.slice(2);
 const portIndex = args.indexOf('--port');
 const cliPort = portIndex !== -1 && args[portIndex + 1] ? parseInt(args[portIndex + 1], 10) : null;
@@ -588,6 +609,7 @@ const isProd = process.env.NODE_ENV === 'production';
 const PORT = cliPort || (!isProd ? 3000 : (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000));
 
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
 function isOriginAllowed(originHeader: string, req: Request): boolean {
   let parsedOrigin: URL;
@@ -664,6 +686,80 @@ app.use((req: Request, res: Response, next) => {
   return next();
 });
 
+// Lightweight performance timing middleware for all API endpoints (skips long-lived SSE streams)
+app.use('/api/', (req: Request, res: Response, next) => {
+  if (req.path === '/game/stream' || req.path === '/game/events') {
+    return next();
+  }
+  const startNs = performance.now();
+  incrementActiveRequests();
+  let finalized = false;
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
+    decrementActiveRequests();
+    const durationMs = performance.now() - startNs;
+    recordHttpRequest(req.method, req.originalUrl || req.path, res.statusCode, durationMs);
+  };
+  res.on('finish', finalize);
+  res.on('close', finalize);
+  return next();
+});
+
+// Zero-dependency gzip compression for text/JSON/JS/CSS responses >= 1KB (skips SSE & binary)
+app.use((req: Request, res: Response, next) => {
+  if (req.path === '/api/game/stream' || req.path === '/api/game/events' || req.method === 'HEAD') {
+    return next();
+  }
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!/\bgzip\b/i.test(acceptEncoding)) {
+    return next();
+  }
+
+  const origSend = res.send.bind(res);
+  res.send = ((body?: any) => {
+    if (res.headersSent || res.getHeader('Content-Encoding') || res.statusCode === 204 || res.statusCode === 304) {
+      return origSend(body);
+    }
+    const contentType = String(res.getHeader('Content-Type') || '');
+    const buf =
+      typeof body === 'string'
+        ? Buffer.from(body, 'utf8')
+        : Buffer.isBuffer(body)
+        ? body
+        : body !== null && body !== undefined && typeof body === 'object'
+        ? Buffer.from(JSON.stringify(body), 'utf8')
+        : null;
+
+    if (!buf || buf.length < 1024) {
+      return origSend(body);
+    }
+
+    const isCompressible =
+      !contentType ||
+      /^(text\/|application\/(json|javascript|xml|x-javascript))/i.test(contentType) ||
+      /\+(json|xml|svg)/i.test(contentType);
+    if (!isCompressible) {
+      return origSend(body);
+    }
+
+    try {
+      const compressed = zlib.gzipSync(buf, { level: 6 });
+      if (!contentType && body !== null && typeof body === 'object' && !Buffer.isBuffer(body)) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      return origSend(compressed);
+    } catch {
+      return origSend(body);
+    }
+  }) as typeof res.send;
+
+  return next();
+});
+
 app.use(express.json({ limit: '256kb' }));
 
 // In-memory sliding-window rate limiters for auth & sensitive API routes
@@ -712,14 +808,14 @@ function createRateLimiter(options: {
 
 const authRateLimiter = createRateLimiter({
   windowMs: 5 * 60 * 1000,
-  maxRequests: 25,
+  maxRequests: Math.max(10, parseInt(process.env.AUTH_RATE_LIMIT_MAX || '25', 10) || 25),
   keyPrefix: 'auth',
   message: 'Too many authentication attempts. Please wait a few minutes before retrying.',
 });
 
 const sensitiveApiRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
-  maxRequests: 120,
+  maxRequests: Math.max(60, parseInt(process.env.API_RATE_LIMIT_MAX || '120', 10) || 120),
   keyPrefix: 'api-mut',
   message: 'Too many requests in a short period. Please slow down and try again.',
 });
@@ -737,7 +833,9 @@ app.use('/api/', (req: Request, res: Response, next) => {
 });
 
 // Persistent State Storage File
-const DB_FILE = path.join('/tmp', 'bingo_db.json');
+const DB_FILE = (process.env.LEGACY_JSON_DB_PATH || '').trim()
+  ? path.resolve(String(process.env.LEGACY_JSON_DB_PATH).trim())
+  : path.join('/tmp', 'bingo_db.json');
 
 // Helper to get local date string YYYY-MM-DD
 function getLocalDateString(): string {
@@ -839,8 +937,47 @@ let isBingoSuspended = false;
 // Game-Scoped Registration Key Helper
 const getRegKey = (gameId: string, cardId: string) => `${gameId}:${cardId}`;
 
-// Store cards: cardId -> BingoCard
+// Store cards: cardId -> BingoCard and secondary index userId -> Set<cardId>
 const cardsMap: Map<string, BingoCard> = new Map();
+const userCardIds: Map<string, Set<string>> = new Map();
+
+function addCardToStore(card: BingoCard) {
+  cardsMap.set(card.id, card);
+  let set = userCardIds.get(card.userId);
+  if (!set) {
+    set = new Set<string>();
+    userCardIds.set(card.userId, set);
+  }
+  set.add(card.id);
+}
+
+function removeCardFromStore(cardId: string) {
+  const existing = cardsMap.get(cardId);
+  if (existing) {
+    const set = userCardIds.get(existing.userId);
+    if (set) {
+      set.delete(cardId);
+      if (set.size === 0) userCardIds.delete(existing.userId);
+    }
+    cardsMap.delete(cardId);
+  }
+}
+
+function getUserCardsList(userId: string): BingoCard[] {
+  const ids = userCardIds.get(userId);
+  if (!ids || ids.size === 0) return [];
+  const result: BingoCard[] = [];
+  ids.forEach((id) => {
+    const card = cardsMap.get(id);
+    if (card) result.push(card);
+  });
+  return result;
+}
+
+// Concurrency guards for card registration, bingo claims, and winner confirmation
+const inFlightCardRegistrations = new Set<string>();
+const inFlightCardClaims = new Set<string>();
+const inFlightWinnerConfirmations = new Set<string>();
 
 // Confirmed registrations: "gameId:cardId" -> CardRegistration
 const registrationsMap: Map<string, CardRegistration> = new Map();
@@ -1151,8 +1288,9 @@ function loadPersistedState() {
       }
       if (data.cards) {
         cardsMap.clear();
+        userCardIds.clear();
         data.cards.forEach((c: BingoCard) => {
-          cardsMap.set(c.id, c);
+          addCardToStore(c);
         });
       }
       if (data.registrations) {
@@ -1221,32 +1359,94 @@ function loadPersistedState() {
   }
 }
 
-function saveStateToDisk() {
+function buildStateSnapshotJson(): string {
+  return JSON.stringify({
+    currentGame,
+    cards: Array.from(cardsMap.values()),
+    registrations: Array.from(registrationsMap.values()),
+    users: Array.from(users.values()),
+    isBingoSuspended,
+    receivingAccounts,
+    paymentMethodSettings,
+    pendingVerificationMeta: Array.from(pendingVerificationMeta.values()),
+    auditLogs: auditLogs.slice(0, 200),
+  });
+}
+
+let pendingDiskFlushTimer: NodeJS.Timeout | null = null;
+let diskFlushInProgress = false;
+let diskFlushQueued = false;
+
+async function executeAsyncDiskFlush(): Promise<void> {
+  if (diskFlushInProgress) {
+    diskFlushQueued = true;
+    return;
+  }
+  diskFlushInProgress = true;
+  const startedAt = performance.now();
   try {
-    const payload = {
-      currentGame,
-      cards: Array.from(cardsMap.values()),
-      registrations: Array.from(registrationsMap.values()),
-      users: Array.from(users.values()),
-      isBingoSuspended,
-      receivingAccounts,
-      paymentMethodSettings,
-      pendingVerificationMeta: Array.from(pendingVerificationMeta.values()),
-      auditLogs: auditLogs.slice(0, 200),
-    };
-    fs.writeFileSync(DB_FILE, JSON.stringify(payload));
-  } catch {
-    // Ignore file write errors
+    const serialized = buildStateSnapshotJson();
+    const tmpPath = `${DB_FILE}.tmp`;
+    await fs.promises.writeFile(tmpPath, serialized, 'utf8');
+    await fs.promises.rename(tmpPath, DB_FILE);
+    recordDiskFlush(performance.now() - startedAt, null);
+  } catch (err) {
+    recordDiskFlush(
+      performance.now() - startedAt,
+      err instanceof Error ? err.message : 'Disk flush failed'
+    );
+  } finally {
+    diskFlushInProgress = false;
+    if (diskFlushQueued) {
+      diskFlushQueued = false;
+      void executeAsyncDiskFlush();
+    }
+  }
+}
+
+function saveStateToDisk() {
+  recordDiskCoalesce();
+  if (pendingDiskFlushTimer) {
+    return;
+  }
+  pendingDiskFlushTimer = setTimeout(() => {
+    pendingDiskFlushTimer = null;
+    void executeAsyncDiskFlush();
+  }, 150);
+  pendingDiskFlushTimer.unref?.();
+}
+
+function flushStateToDiskSync() {
+  if (pendingDiskFlushTimer) {
+    clearTimeout(pendingDiskFlushTimer);
+    pendingDiskFlushTimer = null;
+  }
+  const startedAt = performance.now();
+  try {
+    const tmpPath = `${DB_FILE}.tmp`;
+    fs.writeFileSync(tmpPath, buildStateSnapshotJson(), 'utf8');
+    fs.renameSync(tmpPath, DB_FILE);
+    recordDiskFlush(performance.now() - startedAt, null);
+  } catch (err) {
+    recordDiskFlush(
+      performance.now() - startedAt,
+      err instanceof Error ? err.message : 'Sync disk flush failed'
+    );
   }
 }
 
 loadPersistedState();
 
+let cachedSyncUserStmt: ReturnType<typeof sqliteDb.prepare> | null = null;
+
 function syncUserBalanceFromDb(userId: string): User | null {
   try {
-    const row = sqliteDb
-      .prepare('SELECT id, username, display_name, email, role, balance_minor, phone_number, account_status, games_played, bingos_won, cards_played FROM users WHERE id = ?')
-      .get(userId) as any;
+    if (!cachedSyncUserStmt) {
+      cachedSyncUserStmt = sqliteDb.prepare(
+        'SELECT id, username, display_name, email, role, balance_minor, phone_number, account_status, games_played, bingos_won, cards_played FROM users WHERE id = ?'
+      );
+    }
+    const row = measureDbOp('syncUserBalanceFromDb', () => cachedSyncUserStmt!.get(userId)) as any;
     if (!row) return users.get(userId) || null;
     const existing = users.get(userId);
     const updated: User = existing
@@ -1346,26 +1546,76 @@ function initAuthoritativeWalletStore() {
 
 initAuthoritativeWalletStore();
 
-// SSE (Server-Sent Events) clients
+// SSE (Server-Sent Events) clients with O(1) user & admin indexing
 interface SSEClient {
   id: string;
   res: Response;
   userId?: string;
   role?: 'player' | 'host' | 'admin';
 }
-let sseClients: SSEClient[] = [];
+const MAX_SSE_CLIENTS = 2000;
+const sseClients = new Map<string, SSEClient>();
+const sseClientsByUser = new Map<string, Set<SSEClient>>();
+const adminSseClients = new Set<SSEClient>();
 
-function broadcastEvent(eventType: string, data: unknown) {
-  const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
-  sseClients = sseClients.filter((client) => {
-    try {
-      client.res.write(payload);
-      return true;
-    } catch {
+function addSseClient(client: SSEClient) {
+  sseClients.set(client.id, client);
+  if (client.userId) {
+    let set = sseClientsByUser.get(client.userId);
+    if (!set) {
+      set = new Set<SSEClient>();
+      sseClientsByUser.set(client.userId, set);
+    }
+    set.add(client);
+  }
+  if (client.role === 'admin') {
+    adminSseClients.add(client);
+  }
+}
+
+function removeSseClient(clientId: string) {
+  const client = sseClients.get(clientId);
+  if (!client) return;
+  sseClients.delete(clientId);
+  if (client.userId) {
+    const set = sseClientsByUser.get(client.userId);
+    if (set) {
+      set.delete(client);
+      if (set.size === 0) sseClientsByUser.delete(client.userId);
+    }
+  }
+  if (client.role === 'admin') {
+    adminSseClients.delete(client);
+  }
+}
+
+function writeSseChunk(client: SSEClient, payload: string): boolean {
+  try {
+    if (client.res.writableEnded || client.res.destroyed) {
+      removeSseClient(client.id);
       return false;
     }
-  });
-  saveStateToDisk();
+    client.res.write(payload);
+    return true;
+  } catch {
+    removeSseClient(client.id);
+    return false;
+  }
+}
+
+function broadcastEvent(eventType: string, data: unknown) {
+  if (sseClients.size === 0) return;
+  const payload = `event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`;
+  let delivered = 0;
+  let dropped = 0;
+  for (const client of Array.from(sseClients.values())) {
+    if (writeSseChunk(client, payload)) {
+      delivered += 1;
+    } else {
+      dropped += 1;
+    }
+  }
+  recordSseBroadcast(delivered, dropped);
 }
 
 // Scoped financial notification push over SSE (never leaks private player notifications or admin alerts)
@@ -1373,34 +1623,39 @@ setNotificationBroadcaster((notification: FinancialNotification) => {
   const eventType =
     notification.audience === 'admin' ? 'ADMIN_FINANCIAL_ALERT' : 'FINANCIAL_NOTIFICATION';
   const payload = `event: ${eventType}\ndata: ${JSON.stringify(notification)}\n\n`;
-  sseClients = sseClients.filter((client) => {
-    try {
-      if (notification.audience === 'admin') {
-        if (client.role !== 'admin') return true;
-      } else {
-        if (!notification.recipientUserId || client.userId !== notification.recipientUserId) {
-          return true;
-        }
-      }
-      client.res.write(payload);
-      return true;
-    } catch {
-      return false;
+  if (notification.audience === 'admin') {
+    for (const client of Array.from(adminSseClients)) {
+      if (!writeSseChunk(client, payload)) recordSseDrop(1);
     }
-  });
+  } else if (notification.recipientUserId) {
+    const targets = sseClientsByUser.get(notification.recipientUserId);
+    if (!targets || targets.size === 0) return;
+    for (const client of Array.from(targets)) {
+      if (!writeSseChunk(client, payload)) recordSseDrop(1);
+    }
+  }
 });
 
 // 15-second heartbeat ping to prevent connection drops across proxies / load balancers
-setInterval(() => {
-  sseClients = sseClients.filter((client) => {
-    try {
-      client.res.write(': keepalive\n\n');
-      return true;
-    } catch {
-      return false;
+const sseKeepaliveTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const client of Array.from(sseClients.values())) {
+    if (!writeSseChunk(client, ': keepalive\n\n')) {
+      recordSseDrop(1);
     }
-  });
+  }
 }, 15000);
+sseKeepaliveTimer.unref?.();
+
+// Periodic session cleanup every 30 minutes
+const sessionCleanupTimer = setInterval(() => {
+  try {
+    cleanupExpiredSessions();
+  } catch {
+    // Ignore cleanup errors
+  }
+}, 30 * 60 * 1000);
+sessionCleanupTimer.unref?.();
 
 function clearAllGameTimers() {
   if (countdownTimer) {
@@ -1542,15 +1797,21 @@ function callNextAuthoritativeNumber(): BingoBall | null {
   }
 
   // Cryptographically safe random selection
-  const randomIndex = Math.floor(Math.random() * available.length);
+  const randomIndex = crypto.randomInt(0, available.length);
   const nextNum = available[randomIndex];
   const ball = createBall(nextNum, currentGame.calledNumbers.length + 1);
 
   currentGame.calledNumbers.push(ball);
   currentGame.currentNumber = ball;
 
-  broadcastEvent('NUMBER_CALLED', { ball, game: currentGame });
-  broadcastEvent('GAME_UPDATED', currentGame);
+  saveStateToDisk();
+  broadcastEvent('NUMBER_CALLED', {
+    ball,
+    gameId: currentGame.id,
+    status: currentGame.status,
+    calledCount: currentGame.calledNumbers.length,
+    currentNumber: ball,
+  });
   return ball;
 }
 
@@ -1642,7 +1903,11 @@ const handleSSEStream = (req: Request, res: Response) => {
   if (typeof req.query.userId === 'string' && !verifiedTicket) {
     return res.status(401).json({ error: 'Signed SSE ticket required for user-scoped stream.' });
   }
+  if (sseClients.size >= MAX_SSE_CLIENTS) {
+    return res.status(503).json({ error: 'Realtime stream capacity reached. Please retry shortly.' });
+  }
 
+  req.socket.setNoDelay(true);
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1656,14 +1921,17 @@ const handleSSEStream = (req: Request, res: Response) => {
     userId: verifiedTicket?.userId,
     role: verifiedTicket?.role,
   };
-  sseClients.push(client);
+  addSseClient(client);
+  recordSseConnect();
 
   res.write(`event: INIT\ndata: ${JSON.stringify(currentGame)}\n\n`);
   res.write(`event: GAME_UPDATED\ndata: ${JSON.stringify(currentGame)}\n\n`);
 
-  req.on('close', () => {
-    sseClients = sseClients.filter((c) => c.id !== clientId);
-  });
+  const cleanup = () => {
+    removeSseClient(clientId);
+  };
+  req.on('close', cleanup);
+  req.on('error', cleanup);
 };
 
 app.get('/api/game/stream', handleSSEStream);
@@ -1681,17 +1949,17 @@ app.get('/api/game/cards', (req: Request, res: Response) => {
   const todayStr = getLocalDateString();
   const includeHistory = req.query.includeHistory === 'true';
 
-  // Filter cards strictly owned by this authenticated user
-  const userCards = Array.from(cardsMap.values())
+  // Filter cards strictly owned by this authenticated user via O(user_cards) index
+  const blockedByCardId = new Map(currentGame.blockedCards.map((b) => [b.cardId, b]));
+  const userCards = getUserCardsList(userId)
     .filter((card) => {
-      if (card.userId !== userId) return false;
       if (includeHistory) return true;
       return card.cardDateString === todayStr && !card.isArchived;
     })
     .map((card) => {
       const regKey = getRegKey(currentGame.id, card.id);
       const isReg = registrationsMap.has(regKey);
-      const blockedRecord = currentGame.blockedCards.find((b) => b.cardId === card.id);
+      const blockedRecord = blockedByCardId.get(card.id);
       const isBlockedInCurrentGame = card.isBlocked || Boolean(blockedRecord);
       return {
         ...card,
@@ -1759,7 +2027,7 @@ app.delete('/api/game/cards/:id', (req: Request, res: Response) => {
   }
 
   registrationsMap.delete(regKey);
-  cardsMap.delete(cardId);
+  removeCardFromStore(cardId);
 
   updateRegisteredPlayersCount();
   saveStateToDisk();
@@ -1802,7 +2070,7 @@ app.post('/api/game/cards/delete', (req: Request, res: Response) => {
   }
 
   registrationsMap.delete(regKey);
-  cardsMap.delete(cardId);
+  removeCardFromStore(cardId);
 
   updateRegisteredPlayersCount();
   saveStateToDisk();
@@ -1822,8 +2090,8 @@ app.get('/api/game/cards/history', (req: Request, res: Response) => {
   const userId = session.user.id;
 
   const todayStr = getLocalDateString();
-  const historyCards = Array.from(cardsMap.values()).filter(
-    (card) => card.userId === userId && (card.cardDateString !== todayStr || card.isArchived)
+  const historyCards = getUserCardsList(userId).filter(
+    (card) => card.cardDateString !== todayStr || card.isArchived
   );
 
   res.json(historyCards);
@@ -1873,8 +2141,8 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
   }
 
   const todayStr = getLocalDateString();
-  const existingActiveCards = Array.from(cardsMap.values()).filter(
-    (c) => c.userId === userId && c.cardDateString === todayStr && !c.isArchived
+  const existingActiveCards = getUserCardsList(userId).filter(
+    (c) => c.cardDateString === todayStr && !c.isArchived
   );
 
   if (existingActiveCards.length + numCount > currentGame.maxCardsPerPlayer) {
@@ -1888,7 +2156,7 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
   for (let i = 0; i < numCount; i++) {
     const cardIndex = existingActiveCards.length + i + 1;
     const card = generateBingoCard(currentGame.id, userId, cardIndex, false);
-    cardsMap.set(card.id, card);
+    addCardToStore(card);
     newCards.push(card);
   }
 
@@ -1902,7 +2170,7 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
   });
 });
 
-// Register Card (Atomic, explicit action)
+// Register Card (Atomic, explicit action with duplicate-submission guard)
 app.post('/api/game/cards/register', (req: Request, res: Response) => {
   const session = authenticateRequest(req);
   if (!session.authenticated || !session.user) {
@@ -1933,29 +2201,37 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
     });
   }
 
-  const card = cardsMap.get(cardId);
-  if (!card) {
-    return res.status(404).json({ error: 'Card not found in active session.' });
-  }
-  if (card.userId !== userId) {
-    return res.status(403).json({ error: 'Unauthorized. You do not own this card.' });
-  }
-
-  const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
-  if (isBlockedInCurrentGame) {
-    return res.status(403).json({ error: 'Cannot register a blocked card.' });
+  const regKey = getRegKey(currentGame.id, String(cardId));
+  if (inFlightCardRegistrations.has(regKey)) {
+    return res.status(409).json({
+      error: 'Registration for this card is already being processed.',
+    });
   }
 
-  const regKey = getRegKey(currentGame.id, cardId);
-  const existingReg = registrationsMap.get(regKey);
-  if (existingReg) {
-    if (existingReg.userId !== userId) {
-      return res.status(409).json({
-        conflict: true,
-        error: 'This card is already registered by another player. Please choose another card.',
-        message: 'This card is already registered by another player. Please choose another card.',
-      });
-    } else {
+  inFlightCardRegistrations.add(regKey);
+  try {
+    const card = cardsMap.get(cardId);
+    if (!card) {
+      return res.status(404).json({ error: 'Card not found in active session.' });
+    }
+    if (card.userId !== userId) {
+      return res.status(403).json({ error: 'Unauthorized. You do not own this card.' });
+    }
+
+    const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
+    if (isBlockedInCurrentGame) {
+      return res.status(403).json({ error: 'Cannot register a blocked card.' });
+    }
+
+    const existingReg = registrationsMap.get(regKey);
+    if (existingReg) {
+      if (existingReg.userId !== userId) {
+        return res.status(409).json({
+          conflict: true,
+          error: 'This card is already registered by another player. Please choose another card.',
+          message: 'This card is already registered by another player. Please choose another card.',
+        });
+      }
       return res.json({
         success: true,
         alreadyRegistered: true,
@@ -1963,39 +2239,41 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
         card: { ...card, isRegistered: true, isBlocked: false, gameCode: currentGame.gameCode },
       });
     }
+
+    const newRegistration: CardRegistration = {
+      id: `reg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      gameId: currentGame.id,
+      gameCode: currentGame.gameCode,
+      cardId,
+      userId,
+      registeredAt: Date.now(),
+    };
+
+    registrationsMap.set(regKey, newRegistration);
+    card.isRegistered = true;
+    card.gameId = currentGame.id;
+    card.gameCode = currentGame.gameCode;
+    card.userId = userId;
+    card.registeredAt = newRegistration.registeredAt;
+
+    updateRegisteredPlayersCount();
+    saveStateToDisk();
+
+    broadcastEvent('CARD_REGISTERED', {
+      cardId,
+      gameId: currentGame.id,
+      registeredPlayersCount: currentGame.registeredPlayersCount,
+    });
+
+    return res.json({
+      success: true,
+      message: 'Card successfully registered for the active game!',
+      card: { ...card, isRegistered: true, isBlocked: false },
+      registeredPlayersCount: currentGame.registeredPlayersCount,
+    });
+  } finally {
+    inFlightCardRegistrations.delete(regKey);
   }
-
-  const newRegistration: CardRegistration = {
-    id: `reg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    gameId: currentGame.id,
-    gameCode: currentGame.gameCode,
-    cardId,
-    userId,
-    registeredAt: Date.now(),
-  };
-
-  registrationsMap.set(regKey, newRegistration);
-  card.isRegistered = true;
-  card.gameId = currentGame.id;
-  card.gameCode = currentGame.gameCode;
-  card.userId = userId;
-  card.registeredAt = newRegistration.registeredAt;
-
-  updateRegisteredPlayersCount();
-  saveStateToDisk();
-
-  broadcastEvent('CARD_REGISTERED', {
-    cardId,
-    gameId: currentGame.id,
-    registeredPlayersCount: currentGame.registeredPlayersCount,
-  });
-
-  res.json({
-    success: true,
-    message: 'Card successfully registered for the active game!',
-    card: { ...card, isRegistered: true, isBlocked: false },
-    registeredPlayersCount: currentGame.registeredPlayersCount,
-  });
 });
 
 // PART 5: Manual marking & cross-card synchronization
@@ -2036,10 +2314,9 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
 
     if (autoComplete && typeof num === 'number') {
       const todayStr = getLocalDateString();
-      cardsMap.forEach((otherCard) => {
+      for (const otherCard of getUserCardsList(card.userId)) {
         if (
           otherCard.id !== card.id &&
-          otherCard.userId === card.userId &&
           otherCard.gameId === currentGame.id &&
           otherCard.isRegistered &&
           !otherCard.isBlocked &&
@@ -2059,7 +2336,7 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
             syncedCards.push(otherCard);
           }
         }
-      });
+      }
     }
   }
 
@@ -2071,6 +2348,57 @@ app.post('/api/game/cards/mark', (req: Request, res: Response) => {
     syncedCards,
     markedNumber: card.matrix[row]?.[col],
     isMarked: Boolean(marked),
+  });
+});
+
+// Batched card cell mark endpoint (reduces per-cell HTTP bursts when Auto-Complete marks multiple cards)
+app.post('/api/game/cards/mark-batch', (req: Request, res: Response) => {
+  const session = authenticateRequest(req);
+  if (!session.authenticated || !session.user) {
+    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required to mark cards.' });
+  }
+  const updates = Array.isArray(req.body?.updates) ? req.body.updates : null;
+  if (!updates || updates.length === 0) {
+    return res.status(400).json({ error: 'updates array is required.' });
+  }
+  if (updates.length > 250) {
+    return res.status(400).json({ error: 'Batch update limit exceeded (max 250 cells per batch).' });
+  }
+
+  const effectiveUserId = session.user.id;
+  const touchedCards = new Map<string, BingoCard>();
+  let appliedCount = 0;
+
+  for (const item of updates) {
+    if (!item || typeof item !== 'object') continue;
+    const cardId = typeof item.cardId === 'string' ? item.cardId : '';
+    const row = Number(item.row);
+    const col = Number(item.col);
+    const marked = Boolean(item.marked);
+    if (!cardId || !Number.isInteger(row) || !Number.isInteger(col) || row < 0 || row >= 5 || col < 0 || col >= 5) {
+      continue;
+    }
+    const card = cardsMap.get(cardId);
+    if (!card || card.userId !== effectiveUserId || card.isBlocked) {
+      continue;
+    }
+    if (row === 2 && col === 2) {
+      card.marked[2][2] = true;
+    } else {
+      card.marked[row][col] = marked;
+    }
+    touchedCards.set(card.id, card);
+    appliedCount += 1;
+  }
+
+  if (appliedCount > 0) {
+    saveStateToDisk();
+  }
+
+  return res.json({
+    success: true,
+    appliedCount,
+    cards: Array.from(touchedCards.values()),
   });
 });
 
@@ -2086,20 +2414,14 @@ app.post('/api/game/cards/clear-marks', (req: Request, res: Response) => {
   const userId = session.user.id;
 
   let clearedCount = 0;
-  cardsMap.forEach((card) => {
-    if (card.userId === userId) {
-      for (let r = 0; r < 5; r++) {
-        for (let c = 0; c < 5; c++) {
-          if (r === 2 && c === 2) {
-            card.marked[r][c] = true;
-          } else {
-            card.marked[r][c] = false;
-          }
-        }
+  for (const card of getUserCardsList(userId)) {
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        card.marked[r][c] = r === 2 && c === 2;
       }
-      clearedCount++;
     }
-  });
+    clearedCount++;
+  }
 
   saveStateToDisk();
   res.json({ success: true, message: `Cleared markings on ${clearedCount} card(s).` });
@@ -2590,9 +2912,14 @@ app.post('/api/game/call-number', (req: Request, res: Response) => {
       ball = createBall(specifiedNum, currentGame.calledNumbers.length + 1);
       currentGame.calledNumbers.push(ball);
       currentGame.currentNumber = ball;
-      broadcastEvent('NUMBER_CALLED', { ball, game: currentGame });
-      broadcastEvent('GAME_UPDATED', currentGame);
       saveStateToDisk();
+      broadcastEvent('NUMBER_CALLED', {
+        ball,
+        gameId: currentGame.id,
+        status: currentGame.status,
+        calledCount: currentGame.calledNumbers.length,
+        currentNumber: ball,
+      });
     }
   }
 
@@ -2672,44 +2999,53 @@ app.post('/api/game/claim', (req: Request, res: Response) => {
     });
   }
 
-  // 2. Fetch and authenticate card
-  const card = cardsMap.get(cardId);
-  if (!card) {
-    return res.status(404).json({ success: false, reason: 'Card not found in active game session.' });
-  }
-  if (card.userId !== userId) {
-    return res.status(403).json({ success: false, reason: 'You cannot claim Bingo with another player’s card.' });
-  }
-
-  // 3. Check registration for the CURRENT game
-  const regKey = getRegKey(currentGame.id, cardId);
-  const isRegisteredForCurrentGame = registrationsMap.has(regKey);
-  if (!isRegisteredForCurrentGame) {
-    return res.status(403).json({
+  const claimLockKey = `${currentGame.id}:${String(cardId)}`;
+  if (inFlightCardClaims.has(claimLockKey)) {
+    return res.status(409).json({
       success: false,
-      reason: 'This card was never registered for this game session and is not eligible to claim Bingo.',
+      reason: 'A Bingo claim for this card is already being processed.',
     });
   }
+  inFlightCardClaims.add(claimLockKey);
+  try {
+    // 2. Fetch and authenticate card
+    const card = cardsMap.get(cardId);
+    if (!card) {
+      return res.status(404).json({ success: false, reason: 'Card not found in active game session.' });
+    }
+    if (card.userId !== userId) {
+      return res.status(403).json({ success: false, reason: 'You cannot claim Bingo with another player’s card.' });
+    }
 
-  // 4. Confirm card is not blocked in the current game
-  const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
-  if (isBlockedInCurrentGame) {
-    return res.status(403).json({
-      success: false,
-      reason: 'Card is blocked.',
-      message: 'Card is blocked.',
-    });
-  }
+    // 3. Check registration for the CURRENT game
+    const regKey = getRegKey(currentGame.id, cardId);
+    const isRegisteredForCurrentGame = registrationsMap.has(regKey);
+    if (!isRegisteredForCurrentGame) {
+      return res.status(403).json({
+        success: false,
+        reason: 'This card was never registered for this game session and is not eligible to claim Bingo.',
+      });
+    }
 
-  // 5. Prevent duplicate winning submissions for the same card in this game
-  const alreadyWon = currentGame.winners.some((w) => w.cardId === cardId);
-  if (alreadyWon) {
-    return res.json({
-      success: true,
-      alreadyConfirmed: true,
-      message: `Card ${cardId} has already been verified and recorded as an official winner.`,
-    });
-  }
+    // 4. Confirm card is not blocked in the current game
+    const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
+    if (isBlockedInCurrentGame) {
+      return res.status(403).json({
+        success: false,
+        reason: 'Card is blocked.',
+        message: 'Card is blocked.',
+      });
+    }
+
+    // 5. Prevent duplicate winning submissions for the same card in this game
+    const alreadyWon = currentGame.winners.some((w) => w.cardId === cardId);
+    if (alreadyWon) {
+      return res.json({
+        success: true,
+        alreadyConfirmed: true,
+        message: `Card ${cardId} has already been verified and recorded as an official winner.`,
+      });
+    }
 
   // 6. Root-cause fix for marking persistence lag & race condition:
   // Authoritatively reconcile client marks with official called numbers
@@ -2924,13 +3260,16 @@ app.post('/api/game/claim', (req: Request, res: Response) => {
   broadcastEvent('CLAIM_SUBMITTED', { claim: claimRecord, game: currentGame });
   broadcastEvent('GAME_UPDATED', currentGame);
 
-  res.json({
-    success: true,
-    message: 'Bingo claim verified! System automatic verification passed. Game status changed to Checking Winning Cards. Awaiting administrator review.',
-    claim: claimRecord,
-    autoVerification: claimRecord.autoVerification,
-    claimWindowDeadline: currentGame.claimWindowDeadline,
-  });
+    return res.json({
+      success: true,
+      message: 'Bingo claim verified! System automatic verification passed. Game status changed to Checking Winning Cards. Awaiting administrator review.',
+      claim: claimRecord,
+      autoVerification: claimRecord.autoVerification,
+      claimWindowDeadline: currentGame.claimWindowDeadline,
+    });
+  } finally {
+    inFlightCardClaims.delete(claimLockKey);
+  }
 });
 
 // Host: Block card manually
@@ -3074,109 +3413,129 @@ app.post('/api/game/reset', (req: Request, res: Response) => {
   res.json({ success: true, game: currentGame });
 });
 
-// Authentication endpoints (scrypt password verification + SQLite-backed session tokens + rate limiting)
-app.post('/api/auth/login', authRateLimiter, (req: Request, res: Response) => {
-  const rawIdentifier = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!rawIdentifier || !rawPassword) {
-    return res.status(400).json({ error: 'Username/Email and password are required.' });
-  }
-  if (rawIdentifier.length > 120 || rawPassword.length > 128) {
-    return res.status(400).json({ error: 'Invalid credentials format.' });
-  }
+let cachedFindExistingUserStmt: ReturnType<typeof sqliteDb.prepare> | null = null;
 
-  const dbUser = getUserByIdentifier(rawIdentifier);
-  if (!dbUser) {
-    return res.status(401).json({ error: 'Invalid username/email or password.' });
-  }
+// Authentication endpoints (async scrypt password verification + SQLite-backed session tokens + rate limiting)
+app.post('/api/auth/login', authRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const rawIdentifier = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!rawIdentifier || !rawPassword) {
+      return res.status(400).json({ error: 'Username/Email and password are required.' });
+    }
+    if (rawIdentifier.length > 120 || rawPassword.length > 128) {
+      return res.status(400).json({ error: 'Invalid credentials format.' });
+    }
 
-  const now = Date.now();
-  if (dbUser.locked_until && now < Number(dbUser.locked_until)) {
-    const retryAfterSec = Math.max(1, Math.ceil((Number(dbUser.locked_until) - now) / 1000));
-    res.setHeader('Retry-After', String(retryAfterSec));
-    return res.status(429).json({
-      error: `Account temporarily locked due to repeated failed sign-in attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minute(s).`,
-      retryAfterSeconds: retryAfterSec,
-    });
-  }
+    const dbUser = measureDbOp('auth.getUserByIdentifier', () => getUserByIdentifier(rawIdentifier));
+    if (!dbUser) {
+      return res.status(401).json({ error: 'Invalid username/email or password.' });
+    }
 
-  const accountStatus = dbUser.account_status || 'active';
-  if (accountStatus !== 'active') {
-    return res.status(403).json({
-      error: `Account is currently ${accountStatus}. Contact an administrator for assistance.`,
-    });
-  }
-
-  if (!verifyPassword(rawPassword, dbUser.password_hash)) {
-    const lockInfo = recordFailedLoginAttempt(dbUser.id);
-    if (lockInfo.lockedUntil) {
+    const now = Date.now();
+    if (dbUser.locked_until && now < Number(dbUser.locked_until)) {
+      const retryAfterSec = Math.max(1, Math.ceil((Number(dbUser.locked_until) - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
       return res.status(429).json({
-        error: 'Too many failed sign-in attempts. Account temporarily locked for 5 minutes.',
+        error: `Account temporarily locked due to repeated failed sign-in attempts. Try again in ${Math.ceil(retryAfterSec / 60)} minute(s).`,
+        retryAfterSeconds: retryAfterSec,
       });
     }
-    return res.status(401).json({ error: 'Invalid username/email or password.' });
-  }
 
-  resetFailedLoginAttempts(dbUser.id);
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const { token, expiresAt } = issueAuthToken(dbUser, {
-    ipAddress: forwarded || req.ip || '',
-    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
-  });
-  const synced = syncUserBalanceFromDb(dbUser.id);
-  return res.json({ success: true, user: synced, token, expiresAt });
+    const accountStatus = dbUser.account_status || 'active';
+    if (accountStatus !== 'active') {
+      return res.status(403).json({
+        error: `Account is currently ${accountStatus}. Contact an administrator for assistance.`,
+      });
+    }
+
+    const passwordValid = await verifyPasswordAsync(rawPassword, dbUser.password_hash);
+    if (!passwordValid) {
+      const lockInfo = recordFailedLoginAttempt(dbUser.id);
+      if (lockInfo.lockedUntil) {
+        return res.status(429).json({
+          error: 'Too many failed sign-in attempts. Account temporarily locked for 5 minutes.',
+        });
+      }
+      return res.status(401).json({ error: 'Invalid username/email or password.' });
+    }
+
+    resetFailedLoginAttempts(dbUser.id);
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const { token, expiresAt } = measureDbOp('auth.issueAuthToken', () =>
+      issueAuthToken(dbUser, {
+        ipAddress: forwarded || req.ip || '',
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+      })
+    );
+    const synced = syncUserBalanceFromDb(dbUser.id);
+    return res.json({ success: true, user: synced, token, expiresAt });
+  } catch (err) {
+    console.error('[Auth] Async login failure:', err);
+    return res.status(500).json({ error: 'Authentication service temporarily unavailable.' });
+  }
 });
 
-app.post('/api/auth/register', authRateLimiter, (req: Request, res: Response) => {
-  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
-  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-  const rawDisplayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
-  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+app.post('/api/auth/register', authRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const rawDisplayName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (!rawUsername || !rawEmail || !rawPassword) {
-    return res.status(400).json({ error: 'Username, email, and password are required.' });
-  }
-  if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(rawUsername)) {
-    return res.status(400).json({
-      error: 'Username must be 3–32 characters and contain only letters, numbers, underscores, dots, or hyphens.',
+    if (!rawUsername || !rawEmail || !rawPassword) {
+      return res.status(400).json({ error: 'Username, email, and password are required.' });
+    }
+    if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(rawUsername)) {
+      return res.status(400).json({
+        error: 'Username must be 3–32 characters and contain only letters, numbers, underscores, dots, or hyphens.',
+      });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail.length > 120) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+    if (rawPassword.length < 6 || rawPassword.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+    }
+
+    if (!cachedFindExistingUserStmt) {
+      cachedFindExistingUserStmt = sqliteDb.prepare(
+        'SELECT id FROM users WHERE username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1'
+      );
+    }
+    const existingInDb = measureDbOp('auth.checkDuplicateUser', () =>
+      cachedFindExistingUserStmt!.get(rawUsername, rawEmail)
+    ) as { id: string } | undefined;
+    if (existingInDb) {
+      return res.status(409).json({ error: 'A user with this username or email already exists.' });
+    }
+
+    const passwordHash = await hashPasswordAsync(rawPassword);
+    const newUser: User = {
+      id: `usr-${crypto.randomUUID().slice(0, 12)}`,
+      username: rawUsername,
+      displayName: (rawDisplayName || rawUsername).slice(0, 64),
+      email: rawEmail,
+      // Public self-registration ALWAYS creates a standard player with zero starting balance
+      role: 'player',
+      balance: 0,
+      stats: { gamesPlayed: 0, bingosWon: 0, cardsPlayed: 0 },
+    };
+
+    adminWalletService.syncUserRecord({ ...newUser, passwordHash });
+    const synced = syncUserBalanceFromDb(newUser.id) || newUser;
+    const dbRow = getUserById(synced.id)!;
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const { token, expiresAt } = issueAuthToken(dbRow, {
+      ipAddress: forwarded || req.ip || '',
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
     });
+    saveStateToDisk();
+    return res.status(201).json({ success: true, user: synced, token, expiresAt });
+  } catch (err) {
+    console.error('[Auth] Async register failure:', err);
+    return res.status(500).json({ error: 'Registration temporarily unavailable.' });
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) || rawEmail.length > 120) {
-    return res.status(400).json({ error: 'Please provide a valid email address.' });
-  }
-  if (rawPassword.length < 6 || rawPassword.length > 128) {
-    return res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
-  }
-
-  const existingInDb = sqliteDb
-    .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1')
-    .get(rawUsername, rawEmail) as { id: string } | undefined;
-  if (existingInDb) {
-    return res.status(409).json({ error: 'A user with this username or email already exists.' });
-  }
-
-  const passwordHash = hashPassword(rawPassword);
-  const newUser: User = {
-    id: `usr-${crypto.randomUUID().slice(0, 12)}`,
-    username: rawUsername,
-    displayName: (rawDisplayName || rawUsername).slice(0, 64),
-    email: rawEmail,
-    // Public self-registration ALWAYS creates a standard player with zero starting balance
-    role: 'player',
-    balance: 0,
-    stats: { gamesPlayed: 0, bingosWon: 0, cardsPlayed: 0 },
-  };
-
-  adminWalletService.syncUserRecord({ ...newUser, passwordHash });
-  const synced = syncUserBalanceFromDb(newUser.id) || newUser;
-  const dbRow = getUserById(synced.id)!;
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const { token, expiresAt } = issueAuthToken(dbRow, {
-    ipAddress: forwarded || req.ip || '',
-    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
-  });
-  saveStateToDisk();
-  return res.status(201).json({ success: true, user: synced, token, expiresAt });
 });
 
 app.get('/api/auth/me', (req: Request, res: Response) => {
@@ -3196,52 +3555,57 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   return res.json({ success: true, message: 'Signed out securely.' });
 });
 
-app.post('/api/auth/change-password', (req: Request, res: Response) => {
-  const session = authenticateRequest(req);
-  if (!session.authenticated || !session.user) {
-    return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
-  }
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-  if (!currentPassword || !newPassword) {
-    return res.status(400).json({ error: 'Current password and new password are required.' });
-  }
-  if (newPassword.length < 6 || newPassword.length > 128) {
-    return res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
-  }
-  if (currentPassword === newPassword) {
-    return res.status(400).json({ error: 'New password must be different from your current password.' });
-  }
+app.post('/api/auth/change-password', async (req: Request, res: Response) => {
+  try {
+    const session = authenticateRequest(req);
+    if (!session.authenticated || !session.user) {
+      return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
+    }
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required.' });
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ error: 'New password must be different from your current password.' });
+    }
 
-  const dbUser = getUserById(session.user.id);
-  if (!dbUser || !verifyPassword(currentPassword, dbUser.password_hash)) {
-    return res.status(401).json({ error: 'Current password is incorrect.' });
-  }
+    const dbUser = getUserById(session.user.id);
+    if (!dbUser || !(await verifyPasswordAsync(currentPassword, dbUser.password_hash))) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
 
-  updateUserPasswordAndRevokeSessions(dbUser.id, newPassword, 'user_password_change');
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const { token, expiresAt } = issueAuthToken(dbUser, {
-    ipAddress: forwarded || req.ip || '',
-    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
-  });
-  logAuditEvent(
-    dbUser.id,
-    dbUser.display_name,
-    dbUser.role,
-    'PASSWORD_CHANGED',
-    'player',
-    dbUser.id,
-    `User @${dbUser.username} changed their password and rotated active sessions.`,
-    'info'
-  );
-  saveStateToDisk();
-  return res.json({
-    success: true,
-    message: 'Password updated and previous sessions revoked.',
-    token,
-    expiresAt,
-    user: syncUserBalanceFromDb(dbUser.id) || session.user,
-  });
+    await updateUserPasswordAndRevokeSessionsAsync(dbUser.id, newPassword, 'user_password_change');
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const { token, expiresAt } = issueAuthToken(dbUser, {
+      ipAddress: forwarded || req.ip || '',
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+    });
+    logAuditEvent(
+      dbUser.id,
+      dbUser.display_name,
+      dbUser.role,
+      'PASSWORD_CHANGED',
+      'player',
+      dbUser.id,
+      `User @${dbUser.username} changed their password and rotated active sessions.`,
+      'info'
+    );
+    saveStateToDisk();
+    return res.json({
+      success: true,
+      message: 'Password updated and previous sessions revoked.',
+      token,
+      expiresAt,
+      user: syncUserBalanceFromDb(dbUser.id) || session.user,
+    });
+  } catch (err) {
+    console.error('[Auth] Async change-password failure:', err);
+    return res.status(500).json({ error: 'Unable to update password right now.' });
+  }
 });
 
 app.post('/api/auth/password-reset/request', authRateLimiter, (req: Request, res: Response) => {
@@ -3364,7 +3728,7 @@ app.get('/api/admin/players', (req: Request, res: Response) => {
   }
 
   const playerList = Array.from(users.values()).map((u) => {
-    const userCards = Array.from(cardsMap.values()).filter((c) => c.userId === u.id);
+    const userCards = getUserCardsList(u.id);
     const registeredCount = userCards.filter((c) => c.isRegistered && !c.isBlocked).length;
     const blockedCount = userCards.filter((c) => c.isBlocked).length;
     return {
@@ -3441,7 +3805,7 @@ app.get('/api/admin/users', (req: Request, res: Response) => {
   }
 
   const userList = Array.from(users.values()).map((u) => {
-    const userCards = Array.from(cardsMap.values()).filter((c) => c.userId === u.id);
+    const userCards = getUserCardsList(u.id);
     const registeredCount = userCards.filter((c) => c.isRegistered && !c.isBlocked).length;
     const blockedCount = userCards.filter((c) => c.isBlocked).length;
     return {
@@ -3983,7 +4347,7 @@ app.post('/api/admin/claims/confirm-winner', (req: Request, res: Response) => {
     return res.status(auth.status || 403).json({ error: auth.error });
   }
 
-  const { claimId } = req.body;
+  const { claimId } = req.body || {};
   const claim = claims.find((c) => c.id === claimId);
   if (!claim) {
     return res.status(404).json({ error: 'Claim not found.' });
@@ -3992,97 +4356,106 @@ app.post('/api/admin/claims/confirm-winner', (req: Request, res: Response) => {
     return res.status(409).json({ error: 'Cannot confirm a rejected claim as winner.' });
   }
 
-  const alreadyConfirmedWinner = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
-  if (claim.status === 'confirmed' && alreadyConfirmedWinner) {
-    return res.json({
-      success: true,
-      alreadyConfirmed: true,
-      claim,
-      winner: alreadyConfirmedWinner,
-      winners: currentGame.winners,
-      game: currentGame,
-    });
+  const winnerLockKey = `${currentGame.id}:${claim.cardId}`;
+  if (inFlightWinnerConfirmations.has(winnerLockKey)) {
+    return res.status(409).json({ error: 'Winner confirmation for this card is already in progress.' });
   }
-
-  const card = cardsMap.get(claim.cardId);
-  claim.status = 'confirmed';
-  claim.verifiedAt = Date.now();
-  delete claim.rejectionReason;
-
-  if (card) {
-    card.isBlocked = false;
-    delete card.blockReason;
-    currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
-  }
-
-  let winner = alreadyConfirmedWinner;
-  if (!winner) {
-    winner = {
-      id: `win-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
-      gameId: currentGame.id,
-      claimId: claim.id,
-      cardId: claim.cardId,
-      userId: claim.userId,
-      displayName: claim.userName,
-      winningPattern: WINNING_RULE_LABELS[claim.pattern] || claim.pattern,
-      prizeCategory: claim.prizeCategory,
-      prizeAmount: currentGame.totalPrizePool,
-      confirmedAt: Date.now(),
-      cardMatrix: claim.cardMatrix || card?.matrix,
-      winningCoordinates: claim.autoVerification?.winningCoordinates,
-      calledNumbersAtWin: currentGame.calledNumbers.map((b) => b.number),
-    };
-    currentGame.winners.push(winner);
-  }
-
-  const winnerCount = Math.max(1, currentGame.winners.length);
-  const splitPrize = parseFloat((currentGame.totalPrizePool / winnerCount).toFixed(2));
-  currentGame.winners.forEach((w) => {
-    w.prizeAmount = splitPrize;
-  });
-
-  const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
-  if (winnerUser) {
-    const prizeCredit = adminWalletService.recordBingoPrizeCredit({
-      userId: claim.userId,
-      amountEtb: splitPrize,
-      gameId: currentGame.id,
-      gameCode: currentGame.gameCode,
-      winnerId: winner.id,
-      claimId: claim.id,
-      cardId: claim.cardId,
-      winningPattern: winner.winningPattern,
-      winnerCount,
-      actorId: auth.caller!.id,
-    });
-    if (prizeCredit && !prizeCredit.alreadyApplied) {
-      winnerUser.balance = prizeCredit.newBalance;
-      winnerUser.stats.bingosWon += 1;
-      adminWalletService.syncUserRecord(winnerUser);
-    } else if (prizeCredit) {
-      winnerUser.balance = prizeCredit.newBalance;
+  inFlightWinnerConfirmations.add(winnerLockKey);
+  try {
+    const alreadyConfirmedWinner = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
+    if (claim.status === 'confirmed' && alreadyConfirmedWinner) {
+      return res.json({
+        success: true,
+        alreadyConfirmed: true,
+        claim,
+        winner: alreadyConfirmedWinner,
+        winners: currentGame.winners,
+        game: currentGame,
+      });
     }
+
+    const card = cardsMap.get(claim.cardId);
+    claim.status = 'confirmed';
+    claim.verifiedAt = Date.now();
+    delete claim.rejectionReason;
+
+    if (card) {
+      card.isBlocked = false;
+      delete card.blockReason;
+      currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
+    }
+
+    let winner = alreadyConfirmedWinner;
+    if (!winner) {
+      winner = {
+        id: `win-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`,
+        gameId: currentGame.id,
+        claimId: claim.id,
+        cardId: claim.cardId,
+        userId: claim.userId,
+        displayName: claim.userName,
+        winningPattern: WINNING_RULE_LABELS[claim.pattern] || claim.pattern,
+        prizeCategory: claim.prizeCategory,
+        prizeAmount: currentGame.totalPrizePool,
+        confirmedAt: Date.now(),
+        cardMatrix: claim.cardMatrix || card?.matrix,
+        winningCoordinates: claim.autoVerification?.winningCoordinates,
+        calledNumbersAtWin: currentGame.calledNumbers.map((b) => b.number),
+      };
+      currentGame.winners.push(winner);
+    }
+
+    const winnerCount = Math.max(1, currentGame.winners.length);
+    const splitPrize = parseFloat((currentGame.totalPrizePool / winnerCount).toFixed(2));
+    currentGame.winners.forEach((w) => {
+      w.prizeAmount = splitPrize;
+    });
+
+    const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
+    if (winnerUser) {
+      const prizeCredit = adminWalletService.recordBingoPrizeCredit({
+        userId: claim.userId,
+        amountEtb: splitPrize,
+        gameId: currentGame.id,
+        gameCode: currentGame.gameCode,
+        winnerId: winner.id,
+        claimId: claim.id,
+        cardId: claim.cardId,
+        winningPattern: winner.winningPattern,
+        winnerCount,
+        actorId: auth.caller!.id,
+      });
+      if (prizeCredit && !prizeCredit.alreadyApplied) {
+        winnerUser.balance = prizeCredit.newBalance;
+        winnerUser.stats.bingosWon += 1;
+        adminWalletService.syncUserRecord(winnerUser);
+      } else if (prizeCredit) {
+        winnerUser.balance = prizeCredit.newBalance;
+      }
+    }
+
+    stopAutoCaller();
+
+    logAuditEvent(
+      auth.caller!.id,
+      auth.caller!.displayName,
+      auth.caller!.role,
+      'WINNER_OFFICIALLY_CONFIRMED',
+      'winner',
+      winner.id,
+      `Admin officially confirmed winner ${claim.userName} (${claim.cardId}). Prize: ${splitPrize.toFixed(2)} ETB`,
+      'info'
+    );
+
+    saveStateToDisk();
+    broadcastEvent('WINNER_CONFIRMED', winner);
+    broadcastEvent('CLAIM_UPDATED', { claim, game: currentGame });
+    broadcastEvent('GAME_UPDATED', currentGame);
+
+    return res.json({ success: true, claim, winner, winners: currentGame.winners, game: currentGame });
+  } finally {
+    inFlightWinnerConfirmations.delete(winnerLockKey);
   }
-
-  stopAutoCaller();
-
-  logAuditEvent(
-    auth.caller!.id,
-    auth.caller!.displayName,
-    auth.caller!.role,
-    'WINNER_OFFICIALLY_CONFIRMED',
-    'winner',
-    winner.id,
-    `Admin officially confirmed winner ${claim.userName} (${claim.cardId}). Prize: ${splitPrize.toFixed(2)} ETB`,
-    'info'
-  );
-
-  saveStateToDisk();
-  broadcastEvent('WINNER_CONFIRMED', winner);
-  broadcastEvent('CLAIM_UPDATED', { claim, game: currentGame });
-  broadcastEvent('GAME_UPDATED', currentGame);
-
-  res.json({ success: true, claim, winner, winners: currentGame.winners, game: currentGame });
 });
 
 // Stage 7: Finalize Game & Display Winners (30-second completion countdown before Next Game)
@@ -4166,109 +4539,118 @@ app.post('/api/admin/claims/resolve', (req: Request, res: Response) => {
     if (claim.status === 'rejected') {
       return res.status(409).json({ error: 'Cannot confirm a rejected claim.' });
     }
-    const existingWin = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
-    if (claim.status === 'confirmed' && existingWin) {
-      return res.json({ success: true, alreadyConfirmed: true, claim, game: currentGame });
+    const winnerLockKey = `${currentGame.id}:${claim.cardId}`;
+    if (inFlightWinnerConfirmations.has(winnerLockKey)) {
+      return res.status(409).json({ error: 'Winner confirmation for this card is already in progress.' });
     }
-
-    claim.status = 'confirmed';
-    claim.verifiedAt = Date.now();
-    delete claim.rejectionReason;
-
-    if (card) {
-      card.isBlocked = false;
-      delete card.blockReason;
-      currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
-    }
-
-    let winner = existingWin;
-    if (!winner) {
-      winner = {
-        id: `win-manual-${Date.now()}`,
-        gameId: currentGame.id,
-        claimId: claim.id,
-        cardId: claim.cardId,
-        userId: claim.userId,
-        displayName: claim.userName,
-        winningPattern: WINNING_RULE_LABELS[claim.pattern] || 'Horizontal Line',
-        prizeCategory: claim.prizeCategory,
-        prizeAmount: currentGame.totalPrizePool,
-        confirmedAt: Date.now(),
-        cardMatrix: card?.matrix,
-        winningCoordinates: claim.autoVerification?.winningCoordinates,
-        calledNumbersAtWin: currentGame.calledNumbers.map((b) => b.number),
-      };
-      currentGame.winners.push(winner);
-    }
-
-    const winnerCount = Math.max(1, currentGame.winners.length);
-    const splitPrize = parseFloat((currentGame.totalPrizePool / winnerCount).toFixed(2));
-    currentGame.winners.forEach((w) => {
-      w.prizeAmount = splitPrize;
-    });
-
-    const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
-    if (winnerUser) {
-      const prizeCredit = adminWalletService.recordBingoPrizeCredit({
-        userId: claim.userId,
-        amountEtb: splitPrize,
-        gameId: currentGame.id,
-        gameCode: currentGame.gameCode,
-        winnerId: winner.id,
-        claimId: claim.id,
-        cardId: claim.cardId,
-        winningPattern: winner.winningPattern,
-        winnerCount,
-        actorId: auth.caller!.id,
-      });
-      if (prizeCredit && !prizeCredit.alreadyApplied) {
-        winnerUser.balance = prizeCredit.newBalance;
-        winnerUser.stats.bingosWon += 1;
-        adminWalletService.syncUserRecord(winnerUser);
-      } else if (prizeCredit) {
-        winnerUser.balance = prizeCredit.newBalance;
+    inFlightWinnerConfirmations.add(winnerLockKey);
+    try {
+      const existingWin = currentGame.winners.find((w) => w.claimId === claimId || w.cardId === claim.cardId);
+      if (claim.status === 'confirmed' && existingWin) {
+        return res.json({ success: true, alreadyConfirmed: true, claim, game: currentGame });
       }
+
+      claim.status = 'confirmed';
+      claim.verifiedAt = Date.now();
+      delete claim.rejectionReason;
+
+      if (card) {
+        card.isBlocked = false;
+        delete card.blockReason;
+        currentGame.blockedCards = currentGame.blockedCards.filter((b) => b.cardId !== card.id);
+      }
+
+      let winner = existingWin;
+      if (!winner) {
+        winner = {
+          id: `win-manual-${Date.now()}`,
+          gameId: currentGame.id,
+          claimId: claim.id,
+          cardId: claim.cardId,
+          userId: claim.userId,
+          displayName: claim.userName,
+          winningPattern: WINNING_RULE_LABELS[claim.pattern] || 'Horizontal Line',
+          prizeCategory: claim.prizeCategory,
+          prizeAmount: currentGame.totalPrizePool,
+          confirmedAt: Date.now(),
+          cardMatrix: card?.matrix,
+          winningCoordinates: claim.autoVerification?.winningCoordinates,
+          calledNumbersAtWin: currentGame.calledNumbers.map((b) => b.number),
+        };
+        currentGame.winners.push(winner);
+      }
+
+      const winnerCount = Math.max(1, currentGame.winners.length);
+      const splitPrize = parseFloat((currentGame.totalPrizePool / winnerCount).toFixed(2));
+      currentGame.winners.forEach((w) => {
+        w.prizeAmount = splitPrize;
+      });
+
+      const winnerUser = syncUserBalanceFromDb(claim.userId) || users.get(claim.userId);
+      if (winnerUser) {
+        const prizeCredit = adminWalletService.recordBingoPrizeCredit({
+          userId: claim.userId,
+          amountEtb: splitPrize,
+          gameId: currentGame.id,
+          gameCode: currentGame.gameCode,
+          winnerId: winner.id,
+          claimId: claim.id,
+          cardId: claim.cardId,
+          winningPattern: winner.winningPattern,
+          winnerCount,
+          actorId: auth.caller!.id,
+        });
+        if (prizeCredit && !prizeCredit.alreadyApplied) {
+          winnerUser.balance = prizeCredit.newBalance;
+          winnerUser.stats.bingosWon += 1;
+          adminWalletService.syncUserRecord(winnerUser);
+        } else if (prizeCredit) {
+          winnerUser.balance = prizeCredit.newBalance;
+        }
+      }
+
+      stopAutoCaller();
+      clearAllGameTimers();
+
+      currentGame.status = 'game_completed';
+      const completionDeadline = Date.now() + 30000;
+      currentGame.completionDeadline = completionDeadline;
+
+      const winnerNames = currentGame.winners.map((w) => `${w.displayName} (${w.cardId})`).join(', ');
+      currentGame.announcements.unshift(
+        `🏆 GAME COMPLETED! Winner Confirmed by Host: ${winnerNames}. Displaying Game Completed for 30 seconds.`
+      );
+
+      logAuditEvent(
+        auth.caller!.id,
+        auth.caller!.displayName,
+        auth.caller!.role,
+        'CLAIM_MANUALLY_CONFIRMED',
+        'claim',
+        claim.id,
+        `Host manually confirmed claim for ${claim.userName} (${claim.cardId}): ${reason || 'Host review approved'}`,
+        'info'
+      );
+
+      saveStateToDisk();
+
+      broadcastEvent('GAME_COMPLETED', {
+        winners: currentGame.winners,
+        game: currentGame,
+        completionDeadline,
+      });
+      broadcastEvent('GAME_UPDATED', currentGame);
+
+      if (completionTimer) clearTimeout(completionTimer);
+      completionTimer = setTimeout(() => {
+        completionTimer = null;
+        transitionToNextGame();
+      }, 30000);
+
+      return res.json({ success: true, claim, game: currentGame });
+    } finally {
+      inFlightWinnerConfirmations.delete(winnerLockKey);
     }
-
-    stopAutoCaller();
-    clearAllGameTimers();
-
-    currentGame.status = 'game_completed';
-    const completionDeadline = Date.now() + 30000;
-    currentGame.completionDeadline = completionDeadline;
-
-    const winnerNames = currentGame.winners.map((w) => `${w.displayName} (${w.cardId})`).join(', ');
-    currentGame.announcements.unshift(
-      `🏆 GAME COMPLETED! Winner Confirmed by Host: ${winnerNames}. Displaying Game Completed for 30 seconds.`
-    );
-
-    logAuditEvent(
-      auth.caller!.id,
-      auth.caller!.displayName,
-      auth.caller!.role,
-      'CLAIM_MANUALLY_CONFIRMED',
-      'claim',
-      claim.id,
-      `Host manually confirmed claim for ${claim.userName} (${claim.cardId}): ${reason || 'Host review approved'}`,
-      'info'
-    );
-
-    saveStateToDisk();
-
-    broadcastEvent('GAME_COMPLETED', {
-      winners: currentGame.winners,
-      game: currentGame,
-      completionDeadline,
-    });
-    broadcastEvent('GAME_UPDATED', currentGame);
-
-    if (completionTimer) clearTimeout(completionTimer);
-    completionTimer = setTimeout(() => {
-      completionTimer = null;
-      transitionToNextGame();
-    }, 30000);
-
-    return res.json({ success: true, claim, game: currentGame });
   } else {
     if (claim.status === 'confirmed') {
       return res.status(409).json({ error: 'Cannot reject a claim that has already been confirmed.' });
@@ -9542,6 +9924,26 @@ app.post('/api/admin/system/backup', (req: Request, res: Response) => {
   }
 });
 
+// PHASE 9: Real-time System Performance & Health Metrics Endpoint (Admin only)
+app.get('/api/admin/system/metrics', (req: Request, res: Response) => {
+  const auth = verifyAdminAuthorization(req);
+  if (!auth.authorized) return res.status(auth.status || 403).json({ error: auth.error });
+  try {
+    const snapshot = getMetricsSnapshot({
+      sqliteDb,
+      dbPath: resolveDatabasePath(),
+      activeSseClients: sseClients.size,
+      activeSessionsCount: getActiveSessionCount(),
+      inMemoryCards: cardsMap.size,
+      inMemoryRegistrations: registrationsMap.size,
+      inMemoryUsers: users.size,
+    });
+    res.json(snapshot);
+  } catch {
+    res.status(500).json({ error: 'Unable to collect system performance metrics.' });
+  }
+});
+
 app.all('/api/*', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
@@ -9553,9 +9955,22 @@ async function startServer() {
   const hasDist = fs.existsSync(indexPath);
 
   if (isProd && hasDist) {
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '1y',
+        immutable: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
       if (fs.existsSync(indexPath)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexPath);
       } else {
         res.status(404).send('Resource not found');
@@ -9644,6 +10059,44 @@ export class ErrorOverlay extends HTMLElement {}
   server.listen(PORT, HOST, () => {
     console.log(`[Bingo Server] Running on http://${HOST}:${PORT} (${isProd ? (hasDist ? 'production:static' : 'production:vite-fallback') : 'development'})`);
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Bingo Server] Received ${signal}, flushing state and closing gracefully...`);
+    clearAllGameTimers();
+    clearInterval(sseKeepaliveTimer);
+    clearInterval(sessionCleanupTimer);
+    flushStateToDiskSync();
+    for (const client of Array.from(sseClients.values())) {
+      try {
+        client.res.end();
+      } catch {
+        // Ignore socket close error
+      }
+      removeSseClient(client.id);
+    }
+    server.close(() => {
+      try {
+        sqliteDb.close();
+      } catch {
+        // Ignore db close error
+      }
+      process.exit(0);
+    });
+    setTimeout(() => {
+      try {
+        sqliteDb.close();
+      } catch {
+        // Ignore db close error
+      }
+      process.exit(0);
+    }, 3000).unref?.();
+  };
+
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

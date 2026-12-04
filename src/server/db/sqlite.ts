@@ -2,7 +2,10 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { runMigrations, type MigrationRunSummary } from './migrations.ts';
+
+const scryptAsync = promisify(crypto.scrypt);
 
 export interface DbUserRow {
   id: string;
@@ -64,6 +67,12 @@ export function hashPassword(password: string): string {
   return `${salt}:${derived}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
   if (!password || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
@@ -72,6 +81,22 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   if (!salt || !originalHex || !/^[a-f0-9]+$/i.test(originalHex)) return false;
   try {
     const derived = crypto.scryptSync(password, salt, 64);
+    const original = Buffer.from(originalHex, 'hex');
+    if (derived.length !== original.length) return false;
+    return crypto.timingSafeEqual(derived, original);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (!password || typeof storedHash !== 'string') return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  if (!salt || !originalHex || !/^[a-f0-9]+$/i.test(originalHex)) return false;
+  try {
+    const derived = (await scryptAsync(password, salt, 64)) as Buffer;
     const original = Buffer.from(originalHex, 'hex');
     if (derived.length !== original.length) return false;
     return crypto.timingSafeEqual(derived, original);
@@ -100,8 +125,12 @@ export function openSqliteConnection(dbPath: string): Database.Database {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const conn = new Database(dbPath);
   conn.pragma('journal_mode = WAL');
+  conn.pragma('synchronous = NORMAL');
   conn.pragma('foreign_keys = ON');
   conn.pragma('busy_timeout = 5000');
+  conn.pragma('cache_size = -16000');
+  conn.pragma('temp_store = MEMORY');
+  conn.pragma('mmap_size = 67108864');
   return conn;
 }
 

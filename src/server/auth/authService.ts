@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { db, type DbUserRow, hashPassword, minorToEtb, roundMoney } from '../db/sqlite.ts';
+import type Database from 'better-sqlite3';
+import { db, type DbUserRow, hashPassword, hashPasswordAsync, minorToEtb, roundMoney } from '../db/sqlite.ts';
 
 const configuredSecret = (process.env.AUTH_TOKEN_SECRET || '').trim();
 const isProdEnv = process.env.NODE_ENV === 'production';
@@ -74,21 +75,88 @@ export function mapDbUserToPublic(row: DbUserRow): PublicUser {
   };
 }
 
+interface CachedAuthStatements {
+  getUserById: Database.Statement;
+  getUserByIdentifier: Database.Statement;
+  listAllUsers: Database.Statement;
+  insertSession: Database.Statement;
+  getSessionByJti: Database.Statement;
+  touchSession: Database.Statement;
+  revokeSessionByJti: Database.Statement;
+  revokeAllUserSessions: Database.Statement;
+  updateFailedAttempts: Database.Statement;
+  resetFailedAttempts: Database.Statement;
+  countActiveSessions: Database.Statement;
+  pruneExpiredSessions: Database.Statement;
+}
+
+let cachedAuthDb: Database.Database | null = null;
+let cachedAuthStmts: CachedAuthStatements | null = null;
+
+function getAuthStmts(): CachedAuthStatements {
+  if (cachedAuthStmts && cachedAuthDb === db) {
+    return cachedAuthStmts;
+  }
+  cachedAuthDb = db;
+  cachedAuthStmts = {
+    getUserById: db.prepare('SELECT * FROM users WHERE id = ?'),
+    getUserByIdentifier: db.prepare(
+      'SELECT * FROM users WHERE id = ? COLLATE NOCASE OR username = ? COLLATE NOCASE OR email = ? COLLATE NOCASE LIMIT 1'
+    ),
+    listAllUsers: db.prepare('SELECT * FROM users ORDER BY created_at ASC'),
+    insertSession: db.prepare(
+      `INSERT INTO auth_sessions (
+        jti, user_id, role, issued_at, expires_at, revoked_at, revoke_reason, ip_address, user_agent, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`
+    ),
+    getSessionByJti: db.prepare(
+      'SELECT jti, user_id, role, issued_at, expires_at, revoked_at, last_seen_at FROM auth_sessions WHERE jti = ?'
+    ),
+    touchSession: db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE jti = ?'),
+    revokeSessionByJti: db.prepare(
+      'UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?) WHERE jti = ?'
+    ),
+    revokeAllUserSessions: db.prepare(
+      'UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?) WHERE user_id = ? AND revoked_at IS NULL'
+    ),
+    updateFailedAttempts: db.prepare(
+      'UPDATE users SET failed_login_attempts = ?, locked_until = COALESCE(?, locked_until), updated_at = ? WHERE id = ?'
+    ),
+    resetFailedAttempts: db.prepare(
+      'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
+    ),
+    countActiveSessions: db.prepare(
+      'SELECT COUNT(*) AS cnt FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ?'
+    ),
+    pruneExpiredSessions: db.prepare(
+      'DELETE FROM auth_sessions WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)'
+    ),
+  };
+  return cachedAuthStmts;
+}
+
 export function getUserById(userId: string): DbUserRow | undefined {
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUserRow | undefined;
+  return getAuthStmts().getUserById.get(userId) as DbUserRow | undefined;
 }
 
 export function getUserByIdentifier(identifier: string): DbUserRow | undefined {
-  return db
-    .prepare(
-      'SELECT * FROM users WHERE LOWER(id) = LOWER(?) OR LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) LIMIT 1'
-    )
-    .get(identifier, identifier, identifier) as DbUserRow | undefined;
+  return getAuthStmts().getUserByIdentifier.get(identifier, identifier, identifier) as DbUserRow | undefined;
 }
 
 export function listAllDbUsers(): PublicUser[] {
-  const rows = db.prepare('SELECT * FROM users ORDER BY created_at ASC').all() as DbUserRow[];
+  const rows = getAuthStmts().listAllUsers.all() as DbUserRow[];
   return rows.map(mapDbUserToPublic);
+}
+
+export function getActiveSessionCount(): number {
+  const row = getAuthStmts().countActiveSessions.get(Date.now()) as { cnt: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
+export function cleanupExpiredSessions(retentionMs: number = 1000 * 60 * 60 * 24 * 7): number {
+  const cutoff = Date.now() - retentionMs;
+  const info = getAuthStmts().pruneExpiredSessions.run(cutoff, cutoff);
+  return Number(info.changes || 0);
 }
 
 export function issueAuthToken(
@@ -99,11 +167,7 @@ export function issueAuthToken(
   const expiresAt = now + TOKEN_TTL_MS;
   const jti = `sess-${crypto.randomUUID()}`;
 
-  db.prepare(
-    `INSERT INTO auth_sessions (
-      jti, user_id, role, issued_at, expires_at, revoked_at, revoke_reason, ip_address, user_agent, last_seen_at
-    ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)`
-  ).run(
+  getAuthStmts().insertSession.run(
     jti,
     user.id,
     user.role,
@@ -159,11 +223,8 @@ export function validateAuthSession(payload: TokenPayload): {
   error?: string;
 } {
   const now = Date.now();
-  const sess = db
-    .prepare(
-      'SELECT jti, user_id, role, issued_at, expires_at, revoked_at, last_seen_at FROM auth_sessions WHERE jti = ?'
-    )
-    .get(payload.jti) as
+  const stmts = getAuthStmts();
+  const sess = stmts.getSessionByJti.get(payload.jti) as
     | {
         jti: string;
         user_id: string;
@@ -234,7 +295,7 @@ export function validateAuthSession(payload: TokenPayload): {
 
   if (now - Number(sess.last_seen_at || 0) > 60_000) {
     try {
-      db.prepare('UPDATE auth_sessions SET last_seen_at = ? WHERE jti = ?').run(now, payload.jti);
+      stmts.touchSession.run(now, payload.jti);
     } catch {
       // Non-fatal touch error
     }
@@ -244,15 +305,11 @@ export function validateAuthSession(payload: TokenPayload): {
 }
 
 export function revokeSessionByJti(jti: string, reason: string = 'logout'): void {
-  db.prepare(
-    'UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?) WHERE jti = ?'
-  ).run(Date.now(), reason, jti);
+  getAuthStmts().revokeSessionByJti.run(Date.now(), reason, jti);
 }
 
 export function revokeAllUserSessions(userId: string, reason: string = 'security_reset'): void {
-  db.prepare(
-    'UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?) WHERE user_id = ? AND revoked_at IS NULL'
-  ).run(Date.now(), reason, userId);
+  getAuthStmts().revokeAllUserSessions.run(Date.now(), reason, userId);
 }
 
 export function recordFailedLoginAttempt(userId: string): {
@@ -264,16 +321,12 @@ export function recordFailedLoginAttempt(userId: string): {
   const next = current + 1;
   const now = Date.now();
   const lockedUntil = next >= 5 ? now + 5 * 60 * 1000 : null;
-  db.prepare(
-    'UPDATE users SET failed_login_attempts = ?, locked_until = COALESCE(?, locked_until), updated_at = ? WHERE id = ?'
-  ).run(next, lockedUntil, now, userId);
+  getAuthStmts().updateFailedAttempts.run(next, lockedUntil, now, userId);
   return { attempts: next, lockedUntil };
 }
 
 export function resetFailedLoginAttempts(userId: string): void {
-  db.prepare(
-    'UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?'
-  ).run(Date.now(), userId);
+  getAuthStmts().resetFailedAttempts.run(Date.now(), userId);
 }
 
 export function updateUserPasswordAndRevokeSessions(
@@ -283,6 +336,27 @@ export function updateUserPasswordAndRevokeSessions(
 ): void {
   const now = Date.now();
   const newHash = hashPassword(newPlainPassword);
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE users
+       SET password_hash = ?, password_changed_at = ?, failed_login_attempts = 0, locked_until = NULL, updated_at = ?
+       WHERE id = ?`
+    ).run(newHash, now, now, userId);
+    db.prepare(
+      `UPDATE auth_sessions
+       SET revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?)
+       WHERE user_id = ? AND revoked_at IS NULL`
+    ).run(now, revokeReason, userId);
+  }).immediate();
+}
+
+export async function updateUserPasswordAndRevokeSessionsAsync(
+  userId: string,
+  newPlainPassword: string,
+  revokeReason: string = 'password_changed'
+): Promise<void> {
+  const now = Date.now();
+  const newHash = await hashPasswordAsync(newPlainPassword);
   db.transaction(() => {
     db.prepare(
       `UPDATE users

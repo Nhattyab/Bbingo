@@ -35,7 +35,7 @@ interface CollapsibleGameInfoProps {
   onSelectBlockedCardId: (cardId: string) => void;
 }
 
-export const CollapsibleGameInfo: React.FC<CollapsibleGameInfoProps> = ({
+export const CollapsibleGameInfo: React.FC<CollapsibleGameInfoProps> = React.memo(({
   game,
   calledNumbers,
   latestBall,

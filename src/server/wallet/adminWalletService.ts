@@ -2876,12 +2876,13 @@ export class AdminWalletService {
       return null;
     }
 
-    const idempotencyKey = `bingo_prize:${params.winnerId}`;
+    const idempotencyKey = `bingo_prize:${params.gameId}:${params.cardId}`;
+    const legacyIdempotencyKey = `bingo_prize:${params.winnerId}`;
     const result = this.db
       .transaction(() => {
         const existing = this.db
-          .prepare('SELECT * FROM wallet_ledger WHERE idempotency_key = ?')
-          .get(idempotencyKey) as any;
+          .prepare('SELECT * FROM wallet_ledger WHERE idempotency_key = ? OR idempotency_key = ? LIMIT 1')
+          .get(idempotencyKey, legacyIdempotencyKey) as any;
         if (existing) {
           const userNow = this.db
             .prepare('SELECT balance_minor FROM users WHERE id = ?')
