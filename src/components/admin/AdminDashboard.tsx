@@ -34,7 +34,7 @@ import {
 } from '../../types/bingo';
 import type { WalletAdminSubTab } from './WalletManagementTab';
 import type { FinancialNotification, NotificationListResponse } from '../../types/wallet';
-import { authFetch, getAuthToken, isTransientNetworkError } from '../../utils/apiClient';
+import { authFetch, hasActiveSession, isTransientNetworkError } from '../../utils/apiClient';
 import { Badge, Button, Dialog, NavItem } from '../ui';
 
 const OverviewTab = lazy(() => import('./OverviewTab').then((m) => ({ default: m.OverviewTab })));
@@ -141,7 +141,7 @@ export function AdminDashboard({
   const isAdminUser = currentUser?.role === 'admin';
 
   const fetchAdminNotifications = async () => {
-    if (!currentUser?.id || !isAdminUser || !getAuthToken()) return;
+    if (!currentUser?.id || !isAdminUser || !hasActiveSession()) return;
     setAdminAlertsLoading(true);
     try {
       const res = await authFetch('/api/admin/notifications?limit=100');
@@ -193,7 +193,7 @@ export function AdminDashboard({
 
   // Fetch admin resources
   const fetchAllAdminData = useCallback(async () => {
-    if (!currentUser?.id || !getAuthToken()) return;
+    if (!currentUser?.id || !hasActiveSession()) return;
     try {
       const [cardsRes, playersRes, claimsRes, logsRes, histRes, settingsRes] = await Promise.all([
         authFetch('/api/admin/cards'),
@@ -232,7 +232,7 @@ export function AdminDashboard({
 
   // Real-time ticketed SSE + fallback polling for Admin Alerts & live claim/card refreshes
   useEffect(() => {
-    if (!currentUser?.id || !getAuthToken()) {
+    if (!currentUser?.id || !hasActiveSession()) {
       setAdminAlerts([]);
       setAdminAlertsUnreadCount(0);
       return;

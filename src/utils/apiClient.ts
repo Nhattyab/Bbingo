@@ -1,16 +1,29 @@
 let authToken: string | null = null;
+let cookieSessionActive = false;
 let unauthorizedHandler: (() => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   authToken = token && token.trim().length > 0 ? token.trim() : null;
+  if (authToken) {
+    cookieSessionActive = true;
+  }
 }
 
 export function getAuthToken(): string | null {
   return authToken;
 }
 
+export function setCookieSessionActive(active: boolean): void {
+  cookieSessionActive = active;
+}
+
+export function hasActiveSession(): boolean {
+  return Boolean(authToken) || cookieSessionActive;
+}
+
 export function clearAuthSession(): void {
   authToken = null;
+  cookieSessionActive = false;
 }
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -19,6 +32,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 
 export function getAuthHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
     ...(extraHeaders || {}),
   };
   if (authToken) {
@@ -115,9 +129,10 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
     }
   }
 
-  const hadToken = Boolean(authToken);
+  const hadSession = hasActiveSession();
   const res = await fetchWithRetry(input, {
     ...init,
+    credentials: init.credentials ?? 'include',
     headers: getAuthHeaders(incomingHeaders),
   });
 
@@ -128,8 +143,9 @@ export async function authFetch(input: RequestInfo | URL, init: RequestInit = {}
     urlStr.includes('/api/auth/password-reset') ||
     urlStr.includes('/api/auth/change-password');
 
-  if (res.status === 401 && hadToken && !isAuthBypassPath) {
+  if (res.status === 401 && hadSession && !isAuthBypassPath) {
     authToken = null;
+    cookieSessionActive = false;
     unauthorizedHandler?.();
   }
 

@@ -25,7 +25,12 @@ import {
 } from './src/server/db/sqlite.ts';
 import {
   authenticateRequest,
+  clearSessionCookie,
+  extractBearerToken,
+  extractCookieToken,
+  isCookieMutationCsrfValid,
   requireHostOrAdminAuth,
+  setSessionCookie,
 } from './src/server/auth/middleware.ts';
 import {
   getUserByIdentifier,
@@ -676,9 +681,10 @@ app.use((req: Request, res: Response, next) => {
   if (origin) {
     if (isOriginAllowed(origin, req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key, X-Requested-With');
       res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
@@ -688,6 +694,22 @@ app.use((req: Request, res: Response, next) => {
     }
   } else if (req.method === 'OPTIONS' && req.path.startsWith('/api/')) {
     return res.status(204).end();
+  }
+
+  // Enforce CSRF protection uniformly for cookie-authenticated state-changing /api/ requests
+  if (
+    req.path.startsWith('/api/') &&
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS' &&
+    req.path !== '/api/auth/login' &&
+    req.path !== '/api/auth/register' &&
+    !req.path.startsWith('/api/auth/password-reset/') &&
+    !extractBearerToken(req) &&
+    extractCookieToken(req) &&
+    !isCookieMutationCsrfValid(req)
+  ) {
+    return res.status(403).json({ error: 'Cross-site request verification failed.' });
   }
 
   return next();
@@ -3492,6 +3514,7 @@ app.post('/api/auth/login', authRateLimiter, async (req: Request, res: Response)
       })
     );
     const synced = syncUserBalanceFromDb(dbUser.id);
+    setSessionCookie(req, res, token);
     return res.json({ success: true, user: synced, token, expiresAt });
   } catch (err) {
     console.error('[Auth] Async login failure:', err);
@@ -3554,6 +3577,7 @@ app.post('/api/auth/register', authRateLimiter, async (req: Request, res: Respon
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
     });
     saveStateToDisk();
+    setSessionCookie(req, res, token);
     return res.status(201).json({ success: true, user: synced, token, expiresAt });
   } catch (err) {
     console.error('[Auth] Async register failure:', err);
@@ -3564,6 +3588,9 @@ app.post('/api/auth/register', authRateLimiter, async (req: Request, res: Respon
 app.get('/api/auth/me', (req: Request, res: Response) => {
   const session = authenticateRequest(req);
   if (!session.authenticated || !session.user) {
+    if (session.authSource === 'cookie' && session.statusCode === 401) {
+      clearSessionCookie(req, res);
+    }
     return res.status(session.statusCode || 401).json({ error: session.error || 'Not authenticated' });
   }
   const user = syncUserBalanceFromDb(session.user.id) || session.user;
@@ -3575,6 +3602,7 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
   if (session.authenticated && session.jti) {
     revokeSessionByJti(session.jti, 'user_logout');
   }
+  clearSessionCookie(req, res);
   return res.json({ success: true, message: 'Signed out securely.' });
 });
 
@@ -3618,6 +3646,7 @@ app.post('/api/auth/change-password', async (req: Request, res: Response) => {
       'info'
     );
     saveStateToDisk();
+    setSessionCookie(req, res, token);
     return res.json({
       success: true,
       message: 'Password updated and previous sessions revoked.',

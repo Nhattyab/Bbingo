@@ -21,9 +21,10 @@ import {
   authFetch,
   clearAuthSession,
   fetchWithRetry,
-  getAuthToken,
+  hasActiveSession,
   isTransientNetworkError,
   setAuthToken,
+  setCookieSessionActive,
   setUnauthorizedHandler,
 } from './utils/apiClient';
 
@@ -47,6 +48,7 @@ const AdminDashboard = lazy(() => import('./components/admin/AdminDashboard').th
 export default function App() {
   const { t, language } = useLanguage();
   const [loading, setLoading] = useState<boolean>(true);
+  const [sessionRestored, setSessionRestored] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
@@ -103,7 +105,7 @@ export default function App() {
   const [notificationsLoading, setNotificationsLoading] = useState<boolean>(false);
   const [notificationsError, setNotificationsError] = useState<string | null>(null);
   const [latestNotificationToast, setLatestNotificationToast] = useState<FinancialNotification | null>(null);
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(true);
+  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [celebrationWinner, setCelebrationWinner] = useState<Winner | null>(null);
   const [selectedBallNumber, setSelectedBallNumber] = useState<number | null>(null);
 
@@ -140,9 +142,53 @@ export default function App() {
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // Centralized sign out handler (revokes server session token before clearing memory)
+  // Restore session from HttpOnly cookie across browser page refreshes
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSession = async () => {
+      try {
+        const res = await fetchWithRetry('/api/auth/me', {
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          const user: User = await res.json();
+          setCookieSessionActive(true);
+          setAuthNotice(null);
+          setCurrentUser(user);
+          setIsAuthOpen(false);
+          if (user.role === 'admin' || user.role === 'host') {
+            setShowAdminPanel(true);
+          } else {
+            setShowAdminPanel(false);
+          }
+        } else {
+          clearAuthSession();
+          setCurrentUser(null);
+          setIsAuthOpen(true);
+        }
+      } catch {
+        if (!cancelled) {
+          clearAuthSession();
+          setCurrentUser(null);
+          setIsAuthOpen(true);
+        }
+      } finally {
+        if (!cancelled) {
+          setSessionRestored(true);
+        }
+      }
+    };
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Centralized sign out handler (revokes server session token and clears HttpOnly cookie before clearing memory)
   const handleLogout = () => {
-    if (getAuthToken()) {
+    if (hasActiveSession()) {
       void authFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     }
     resetClientSessionState(null);
@@ -151,6 +197,7 @@ export default function App() {
   // Centralized sign in / switch account handler
   const handleLoginSuccess = (user: User, token: string) => {
     setAuthToken(token);
+    setCookieSessionActive(true);
     setAuthNotice(null);
     setCurrentUser(user);
     setIsAuthOpen(false);
@@ -163,7 +210,7 @@ export default function App() {
 
   // Lightweight balance refresh on financial notifications without re-fetching cards
   const refreshUserBalance = useCallback(async () => {
-    if (!currentUser?.id || !getAuthToken()) return;
+    if (!currentUser?.id || !hasActiveSession()) return;
     try {
       const res = await authFetch('/api/auth/me');
       if (res.ok) {
@@ -212,7 +259,7 @@ export default function App() {
         prevClaimWindowRef.current = Boolean(gameData.claimWindowActive);
       }
 
-      if (currentUser?.id && getAuthToken()) {
+      if (currentUser?.id && hasActiveSession()) {
         const [cardsResult, meResult] = await Promise.allSettled([
           authFetch('/api/game/cards'),
           authFetch('/api/auth/me'),
@@ -254,14 +301,15 @@ export default function App() {
     }
   }, [currentUser?.id]);
 
-  // Refetch when authenticated user ID changes
+  // Refetch after initial session restoration and whenever authenticated user ID changes
   useEffect(() => {
+    if (!sessionRestored) return;
     void fetchGameAndCards();
-  }, [fetchGameAndCards]);
+  }, [fetchGameAndCards, sessionRestored]);
 
   // Fetch player notifications & fallback poll every 20s
   const fetchPlayerNotifications = async () => {
-    if (!currentUser?.id || !getAuthToken()) return;
+    if (!currentUser?.id || !hasActiveSession()) return;
     setNotificationsLoading(true);
     try {
       const res = await authFetch('/api/notifications?limit=100');
@@ -281,7 +329,7 @@ export default function App() {
   };
 
   const handleMarkNotificationRead = async (notificationId: string) => {
-    if (!currentUser?.id || !getAuthToken()) return;
+    if (!currentUser?.id || !hasActiveSession()) return;
     try {
       const res = await authFetch(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
         method: 'POST',
@@ -303,7 +351,7 @@ export default function App() {
   };
 
   const handleMarkAllNotificationsRead = async () => {
-    if (!currentUser?.id || !getAuthToken()) return;
+    if (!currentUser?.id || !hasActiveSession()) return;
     try {
       const res = await authFetch('/api/notifications/read-all', {
         method: 'POST',
@@ -345,6 +393,7 @@ export default function App() {
 
   // Server-Sent Events (SSE) Listener for Real-Time Updates
   useEffect(() => {
+    if (!sessionRestored) return;
     let sse: EventSource | null = null;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
@@ -366,7 +415,7 @@ export default function App() {
     const setupSSE = async () => {
       try {
         let url = '/api/game/events';
-        if (currentUser?.id && getAuthToken()) {
+        if (currentUser?.id && hasActiveSession()) {
           const ticketRes = await authFetch('/api/auth/sse-ticket');
           if (cancelled) return;
           if (ticketRes.ok) {
@@ -638,7 +687,7 @@ export default function App() {
       if (sse) sse.close();
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
     };
-  }, [currentUser?.id, fetchGameAndCards, refreshUserBalance]);
+  }, [currentUser?.id, fetchGameAndCards, refreshUserBalance, sessionRestored]);
 
   // Timers countdown calculation (only runs an active interval while a deadline is active)
   useEffect(() => {
@@ -1521,9 +1570,9 @@ export default function App() {
           />
         )}
 
-        {(isAuthOpen || !currentUser) && (
+        {(isAuthOpen || (!currentUser && sessionRestored)) && (
           <AuthModal
-            isOpen={isAuthOpen || !currentUser}
+            isOpen={isAuthOpen || (!currentUser && sessionRestored)}
             onClose={() => {
               if (currentUser) {
                 setIsAuthOpen(false);
