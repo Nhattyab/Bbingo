@@ -1376,6 +1376,29 @@ const MIGRATIONS: MigrationDefinition[] = [
       `);
     },
   },
+  {
+    version: 12,
+    name: '012_mobile_push_tokens',
+    up: ({ db }) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mobile_push_tokens (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          expo_push_token TEXT NOT NULL UNIQUE,
+          platform TEXT NOT NULL CHECK (platform IN ('ios', 'android', 'web', 'unknown')),
+          device_name TEXT,
+          app_version TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_used_at INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mobile_push_tokens_user
+          ON mobile_push_tokens (user_id, enabled);
+      `);
+    },
+  },
 ];
 
 export function runMigrations(

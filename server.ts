@@ -72,6 +72,13 @@ import {
   recordSseConnect,
   recordSseDrop,
 } from './src/server/monitoring/metrics.ts';
+import {
+  dispatchPushNotificationBroadcast,
+  dispatchPushNotificationToUser,
+  isValidExpoPushToken,
+  registerMobilePushToken,
+  unregisterMobilePushToken,
+} from './src/server/notifications/pushService.ts';
 import type { DepositProvider, FinancialNotification, FinancialReportPeriod } from './src/types/wallet.ts';
 export type BingoColumn = 'B' | 'I' | 'N' | 'G' | 'O';
 
@@ -1628,6 +1635,17 @@ setNotificationBroadcaster((notification: FinancialNotification) => {
       if (!writeSseChunk(client, payload)) recordSseDrop(1);
     }
   } else if (notification.recipientUserId) {
+    dispatchPushNotificationToUser(notification.recipientUserId, {
+      title: notification.title,
+      body: notification.message,
+      data: {
+        type: 'FINANCIAL_NOTIFICATION',
+        notificationId: notification.id,
+        category: notification.category,
+        eventType: notification.eventType,
+        amountETB: notification.amountETB ?? null,
+      },
+    });
     const targets = sseClientsByUser.get(notification.recipientUserId);
     if (!targets || targets.size === 0) return;
     for (const client of Array.from(targets)) {
@@ -2763,6 +2781,11 @@ app.post('/api/game/start', (req: Request, res: Response) => {
       game: currentGame,
     });
     broadcastEvent('GAME_UPDATED', currentGame);
+    dispatchPushNotificationBroadcast({
+      title: `Bingo Round ${currentGame.gameCode} Started`,
+      body: `Number calling begins in 5 seconds!`,
+      data: { type: 'GAME_STARTED', gameId: currentGame.id, gameCode: currentGame.gameCode },
+    });
 
     // 5-Second Delay before first number call
     postCountdownDelayTimer = setTimeout(() => {
@@ -4451,6 +4474,16 @@ app.post('/api/admin/claims/confirm-winner', (req: Request, res: Response) => {
     broadcastEvent('WINNER_CONFIRMED', winner);
     broadcastEvent('CLAIM_UPDATED', { claim, game: currentGame });
     broadcastEvent('GAME_UPDATED', currentGame);
+    dispatchPushNotificationToUser(claim.userId, {
+      title: 'Bingo Winner Confirmed!',
+      body: `Congratulations ${winner.displayName}! Card #${winner.cardId} won +${winner.prizeAmount.toFixed(2)} ETB.`,
+      data: {
+        type: 'WINNER_CONFIRMED',
+        winnerId: winner.id,
+        cardId: winner.cardId,
+        prizeAmount: winner.prizeAmount,
+      },
+    });
 
     return res.json({ success: true, claim, winner, winners: currentGame.winners, game: currentGame });
   } finally {
@@ -9833,6 +9866,44 @@ app.post('/api/notifications/:id/read', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Notification not found for your account.' });
   }
   res.json({ success: true, ...result });
+});
+
+app.post('/api/notifications/push-token', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required to register push token.' });
+  }
+  const expoPushToken = typeof req.body?.expoPushToken === 'string' ? req.body.expoPushToken.trim() : '';
+  if (!expoPushToken || !isValidExpoPushToken(expoPushToken)) {
+    return res.status(400).json({ error: 'Valid Expo push token is required.' });
+  }
+  try {
+    const record = registerMobilePushToken({
+      userId: user.id,
+      expoPushToken,
+      platform: typeof req.body?.platform === 'string' ? req.body.platform : 'unknown',
+      deviceName: typeof req.body?.deviceName === 'string' ? req.body.deviceName : null,
+      appVersion: typeof req.body?.appVersion === 'string' ? req.body.appVersion : null,
+    });
+    return res.status(201).json({ success: true, token: record });
+  } catch (err) {
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to register push token.',
+    });
+  }
+});
+
+app.delete('/api/notifications/push-token', (req: Request, res: Response) => {
+  const user = getAuthenticatedSessionUser(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const expoPushToken = typeof req.body?.expoPushToken === 'string' ? req.body.expoPushToken.trim() : '';
+  if (!expoPushToken) {
+    return res.status(400).json({ error: 'expoPushToken is required.' });
+  }
+  const removed = unregisterMobilePushToken(user.id, expoPushToken);
+  return res.json({ success: true, removed });
 });
 
 app.get('/api/admin/notifications', (req: Request, res: Response) => {
