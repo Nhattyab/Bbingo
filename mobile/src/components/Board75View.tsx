@@ -1,7 +1,7 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { BingoBall, BingoColumn } from '../shared/types/bingo';
-import { BINGO_COLUMN_COLORS, COLORS, RADII } from '../theme/tokens';
+import { BINGO_COLUMN_COLORS, getThemePalette, type ThemeMode } from '../theme/tokens';
 
 const ROWS: { letter: BingoColumn; start: number; end: number }[] = [
   { letter: 'B', start: 1, end: 15 },
@@ -14,7 +14,9 @@ const ROWS: { letter: BingoColumn; start: number; end: number }[] = [
 export const Board75View: React.FC<{
   calledNumbers: BingoBall[];
   latestBall: BingoBall | null;
-}> = React.memo(({ calledNumbers, latestBall }) => {
+  themeMode?: ThemeMode;
+}> = React.memo(({ calledNumbers, latestBall, themeMode = 'light' }) => {
+  const palette = getThemePalette(themeMode);
   const calledSet = new Set(calledNumbers.map((b) => b.number));
 
   return (
@@ -43,15 +45,27 @@ export const Board75View: React.FC<{
                   key={num}
                   style={[
                     styles.numBox,
-                    isCalled && styles.numBoxCalled,
-                    isLatest && styles.numBoxLatest,
+                    {
+                      backgroundColor: isLatest
+                        ? palette.teal
+                        : isCalled
+                        ? palette.navy
+                        : palette.surfaceAlt,
+                      borderColor: isLatest
+                        ? palette.tealDark
+                        : isCalled
+                        ? palette.navy
+                        : palette.border,
+                    },
                   ]}
                 >
                   <Text
                     style={[
                       styles.numText,
-                      isCalled && styles.numTextCalled,
-                      isLatest && styles.numTextLatest,
+                      {
+                        color: isLatest || isCalled ? '#FFFFFF' : palette.textSubtle,
+                        fontWeight: isLatest ? '900' : '700',
+                      },
                     ]}
                   >
                     {num}
@@ -78,13 +92,13 @@ const styles = StyleSheet.create({
   letterPill: {
     width: 26,
     height: 26,
-    borderRadius: 6,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
   },
   letterText: {
-    color: COLORS.white,
-    fontWeight: '800',
+    color: '#FFFFFF',
+    fontWeight: '900',
     fontSize: 12,
   },
   numbersRow: {
@@ -93,33 +107,15 @@ const styles = StyleSheet.create({
     paddingRight: 4,
   },
   numBox: {
-    width: 26,
-    height: 26,
-    borderRadius: 6,
-    backgroundColor: COLORS.bg,
+    width: 27,
+    height: 27,
+    borderRadius: 8,
     borderWidth: 1,
-    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  numBoxCalled: {
-    backgroundColor: COLORS.navy,
-    borderColor: COLORS.navy,
-  },
-  numBoxLatest: {
-    backgroundColor: COLORS.teal,
-    borderColor: COLORS.tealDark,
-  },
   numText: {
     fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.textSubtle,
-  },
-  numTextCalled: {
-    color: COLORS.white,
-  },
-  numTextLatest: {
-    color: COLORS.white,
-    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
   },
 });

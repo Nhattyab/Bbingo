@@ -7,101 +7,68 @@ import {
   View,
 } from 'react-native';
 import { NavigationContainer } from '@react-navigation/native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
-import { Bell, History, Trophy, User as UserIcon, Wallet, X } from 'lucide-react-native';
+import { Bell, X } from 'lucide-react-native';
 
+import type { RootStackParamList } from './src/navigation/types';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { GameProvider, useGame } from './src/context/GameContext';
-import { LanguageProvider, useLanguage } from './src/context/LanguageContext';
+import { LanguageProvider } from './src/context/LanguageContext';
 import { AuthScreen } from './src/screens/AuthScreen';
 import { PlayScreen } from './src/screens/PlayScreen';
 import { HistoryScreen } from './src/screens/HistoryScreen';
 import { WalletScreen } from './src/screens/WalletScreen';
 import { NotificationsScreen } from './src/screens/NotificationsScreen';
 import { AccountScreen } from './src/screens/AccountScreen';
-import { COLORS, RADII } from './src/theme/tokens';
+import { BrandMark } from './src/components/BrandMark';
+import { DARK_THEME, getThemePalette, RADII, SHADOWS } from './src/theme/tokens';
 
-const Tab = createBottomTabNavigator();
+const Stack = createNativeStackNavigator<RootStackParamList>();
 
-function AuthenticatedTabs() {
-  const { t } = useLanguage();
-  const { unreadNotificationsCount, latestToast, dismissToast } = useGame();
+function AuthenticatedStack() {
+  const insets = useSafeAreaInsets();
+  const { preferences, latestToast, dismissToast } = useGame();
+  const palette = getThemePalette(preferences.themeMode);
 
   return (
-    <View style={styles.flexOne}>
+    <View style={[styles.flexOne, { backgroundColor: palette.bg }]}>
+      <StatusBar style={preferences.themeMode === 'dark' ? 'light' : 'dark'} />
       <NavigationContainer>
-        <Tab.Navigator
+        <Stack.Navigator
+          initialRouteName="Home"
           screenOptions={{
-            headerStyle: { backgroundColor: COLORS.navy },
-            headerTintColor: COLORS.white,
-            headerTitleStyle: { fontWeight: '800', fontSize: 16 },
-            tabBarActiveTintColor: COLORS.navy,
-            tabBarInactiveTintColor: COLORS.textSubtle,
-            tabBarLabelStyle: { fontSize: 11, fontWeight: '700' },
-            tabBarStyle: {
-              backgroundColor: COLORS.surface,
-              borderTopColor: COLORS.border,
-              height: 60,
-              paddingBottom: 6,
-              paddingTop: 4,
-            },
+            headerShown: false,
+            animation: 'slide_from_right',
+            contentStyle: { backgroundColor: palette.bg },
           }}
         >
-          <Tab.Screen
-            name="Play"
-            component={PlayScreen}
-            options={{
-              title: t.appName,
-              tabBarLabel: t.homeGame.split('/')[0].trim(),
-              tabBarIcon: ({ color, size }) => <Trophy color={color} size={size} />,
-            }}
-          />
-          <Tab.Screen
-            name="History"
-            component={HistoryScreen}
-            options={{
-              title: t.gameHistory,
-              tabBarLabel: t.gameHistory,
-              tabBarIcon: ({ color, size }) => <History color={color} size={size} />,
-            }}
-          />
-          <Tab.Screen
-            name="Wallet"
-            component={WalletScreen}
-            options={{
-              title: t.walletTitle,
-              tabBarLabel: t.walletTitle,
-              tabBarIcon: ({ color, size }) => <Wallet color={color} size={size} />,
-            }}
-          />
-          <Tab.Screen
-            name="Alerts"
-            component={NotificationsScreen}
-            options={{
-              title: t.notifications,
-              tabBarLabel: t.notifications,
-              tabBarBadge: unreadNotificationsCount > 0 ? unreadNotificationsCount : undefined,
-              tabBarIcon: ({ color, size }) => <Bell color={color} size={size} />,
-            }}
-          />
-          <Tab.Screen
-            name="Account"
-            component={AccountScreen}
-            options={{
-              title: t.profile,
-              tabBarLabel: t.profile,
-              tabBarIcon: ({ color, size }) => <UserIcon color={color} size={size} />,
-            }}
-          />
-        </Tab.Navigator>
+          <Stack.Screen name="Home" component={PlayScreen} />
+          <Stack.Screen name="Wallet" component={WalletScreen} />
+          <Stack.Screen name="History" component={HistoryScreen} />
+          <Stack.Screen name="Notifications" component={NotificationsScreen} />
+          <Stack.Screen name="Account" component={AccountScreen} />
+        </Stack.Navigator>
       </NavigationContainer>
 
       {latestToast && (
-        <View style={styles.toast}>
+        <View
+          style={[
+            styles.toast,
+            SHADOWS.floating,
+            {
+              top: Math.max(12, insets.top + 8),
+              backgroundColor: palette.navy,
+              borderColor: palette.teal,
+            },
+          ]}
+        >
+          <View style={[styles.toastIcon, { backgroundColor: 'rgba(20, 184, 166, 0.2)' }]}>
+            <Bell size={16} color={palette.teal} />
+          </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.toastTitle} numberOfLines={1}>
+            <Text style={[styles.toastTitle, { color: palette.teal }]} numberOfLines={1}>
               {latestToast.title}
             </Text>
             <Text style={styles.toastBody} numberOfLines={2}>
@@ -109,7 +76,7 @@ function AuthenticatedTabs() {
             </Text>
           </View>
           <TouchableOpacity onPress={dismissToast} style={styles.toastClose}>
-            <X size={16} color={COLORS.white} />
+            <X size={16} color="#FFFFFF" />
           </TouchableOpacity>
         </View>
       )}
@@ -123,20 +90,25 @@ function RootRouter() {
   if (bootstrapping) {
     return (
       <View style={styles.splash}>
-        <Trophy size={40} color={COLORS.teal} />
-        <Text style={styles.splashTitle}>MY Bingo</Text>
-        <ActivityIndicator size="large" color={COLORS.teal} style={{ marginTop: 12 }} />
+        <StatusBar style="light" />
+        <BrandMark size={52} showWordmark themeMode="dark" />
+        <ActivityIndicator size="large" color={DARK_THEME.teal} style={{ marginTop: 14 }} />
       </View>
     );
   }
 
   if (!user) {
-    return <AuthScreen />;
+    return (
+      <>
+        <StatusBar style="light" />
+        <AuthScreen />
+      </>
+    );
   }
 
   return (
     <GameProvider>
-      <AuthenticatedTabs />
+      <AuthenticatedStack />
     </GameProvider>
   );
 }
@@ -144,7 +116,6 @@ function RootRouter() {
 export default function App() {
   return (
     <SafeAreaProvider>
-      <StatusBar style="light" />
       <LanguageProvider>
         <AuthProvider>
           <RootRouter />
@@ -158,37 +129,35 @@ const styles = StyleSheet.create({
   flexOne: { flex: 1 },
   splash: {
     flex: 1,
-    backgroundColor: COLORS.navy,
+    backgroundColor: DARK_THEME.navyDark,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-  },
-  splashTitle: {
-    color: COLORS.white,
-    fontSize: 26,
-    fontWeight: '900',
+    gap: 10,
   },
   toast: {
     position: 'absolute',
-    top: 52,
     left: 14,
     right: 14,
-    backgroundColor: COLORS.navyDark,
     borderWidth: 1,
-    borderColor: COLORS.teal,
     borderRadius: RADII.lg,
     padding: 12,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
+  toastIcon: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   toastTitle: {
-    color: COLORS.teal,
     fontSize: 13,
     fontWeight: '800',
   },
   toastBody: {
-    color: COLORS.white,
+    color: '#FFFFFF',
     fontSize: 12,
     marginTop: 2,
   },

@@ -6,15 +6,16 @@ import {
   RefreshControl,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TouchableOpacity,
   useWindowDimensions,
   View,
 } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import {
-  ArchiveRestore,
   Award,
   Check,
   CheckCircle2,
@@ -22,10 +23,14 @@ import {
   ChevronUp,
   Copy,
   HelpCircle,
+  LayoutGrid,
+  Lightbulb,
   Lock,
+  Menu,
   Plus,
   Redo2,
   RefreshCw,
+  SlidersHorizontal,
   Sparkles,
   Trophy,
   Undo2,
@@ -35,23 +40,32 @@ import {
 } from 'lucide-react-native';
 import type { BingoCard, Winner } from '../shared/types/bingo';
 import { getDisplayCardNumber } from '../shared/utils/bingoRules';
-import { useAuth } from '../context/AuthContext';
+import type { RootStackParamList } from '../navigation/types';
 import { useGame } from '../context/GameContext';
 import { useLanguage } from '../context/LanguageContext';
 import { authFetch, parseApiJson } from '../services/apiClient';
-import { BINGO_COLUMN_COLORS, COLORS, RADII } from '../theme/tokens';
+import {
+  BINGO_COLUMN_COLORS,
+  getThemePalette,
+  RADII,
+  SHADOWS,
+} from '../theme/tokens';
 import { Badge, type BadgeTone } from '../components/Badge';
 import { BingoCardView } from '../components/BingoCardView';
 import { Board75View } from '../components/Board75View';
+import { BrandMark } from '../components/BrandMark';
+import { GameSettingsModal } from '../components/GameSettingsModal';
+import { GenerateCardsModal } from '../components/GenerateCardsModal';
 import { PatternPreviewModal, WinnerInspectModal } from '../components/PatternPreviewModal';
+import { PlayerSidebar } from '../components/PlayerSidebar';
 
-type CardFilter = 'all' | 'registered' | 'unregistered';
+type NavProp = NativeStackNavigationProp<RootStackParamList, 'Home'>;
 
 export const PlayScreen: React.FC = () => {
-  const { width } = useWindowDimensions();
-  const isTablet = width >= 720;
+  const navigation = useNavigation<NavProp>();
+  const { width: screenWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
 
-  const { user } = useAuth();
   const {
     game,
     cards,
@@ -61,6 +75,7 @@ export const PlayScreen: React.FC = () => {
     claimWindowSeconds,
     completionSeconds,
     preferences,
+    unreadNotificationsCount,
     celebrationWinner,
     claimFeedback,
     canUndo,
@@ -76,18 +91,24 @@ export const PlayScreen: React.FC = () => {
     deleteCard,
     restoreSavedCard,
     toggleMarkCell,
+    clearAllMarks,
     undoLastMark,
     redoLastMark,
     submitBingoClaim,
   } = useGame();
   const { t, language, getRuleName, getStatusLabel, translateAnnouncement } = useLanguage();
 
+  const themeMode = preferences.themeMode;
+  const palette = getThemePalette(themeMode);
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [generateOpen, setGenerateOpen] = useState(false);
   const [boardExpanded, setBoardExpanded] = useState(false);
   const [showPatternModal, setShowPatternModal] = useState(false);
   const [inspectWinner, setInspectWinner] = useState<Winner | null>(null);
   const [codeCopied, setCodeCopied] = useState(false);
 
-  const [genCount, setGenCount] = useState(1);
   const [busyAction, setBusyAction] = useState(false);
   const [busyCardId, setBusyCardId] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<{ text: string; tone: 'success' | 'error' } | null>(
@@ -95,12 +116,18 @@ export const PlayScreen: React.FC = () => {
   );
   const [refreshing, setRefreshing] = useState(false);
 
-  const [cardFilter, setCardFilter] = useState<CardFilter>('all');
-  const [twoColumns, setTwoColumns] = useState(isTablet);
-
   const [savedModalOpen, setSavedModalOpen] = useState(false);
   const [savedCards, setSavedCards] = useState<BingoCard[]>([]);
   const [loadingSaved, setLoadingSaved] = useState(false);
+
+  // Responsive grid calculation: 2 cols on normal phones, 3 on wider phones, 4 on tablets or chosen
+  const autoColumns: 2 | 3 | 4 = screenWidth >= 820 ? 4 : screenWidth >= 540 ? 3 : 2;
+  const activeColumns: 2 | 3 | 4 = preferences.boardColumns ?? autoColumns;
+  const gridGap = activeColumns === 2 ? 10 : activeColumns === 3 ? 8 : 6;
+  const horizontalPad = 12;
+  const cardWidth = Math.floor(
+    (screenWidth - horizontalPad * 2 - gridGap * (activeColumns - 1)) / activeColumns
+  );
 
   const calledSet = useMemo(
     () => new Set((game?.calledNumbers || []).map((b) => b.number)),
@@ -112,11 +139,23 @@ export const PlayScreen: React.FC = () => {
     [game?.calledNumbers]
   );
 
-  const filteredCards = useMemo(() => {
-    if (cardFilter === 'registered') return cards.filter((c) => c.isRegistered);
-    if (cardFilter === 'unregistered') return cards.filter((c) => !c.isRegistered);
-    return cards;
-  }, [cards, cardFilter]);
+  const visibleCards = useMemo(() => {
+    let list = preferences.hideUnregistered
+      ? cards.filter((c) => c.isRegistered)
+      : [...cards];
+
+    if (preferences.sortCards === 'registered') {
+      list.sort((a, b) => Number(b.isRegistered) - Number(a.isRegistered));
+    } else if (preferences.sortCards === 'marked') {
+      const countMarks = (c: BingoCard) =>
+        (c.marked || []).reduce(
+          (acc, row) => acc + row.filter(Boolean).length,
+          0
+        );
+      list.sort((a, b) => countMarks(b) - countMarks(a));
+    }
+    return list;
+  }, [cards, preferences.hideUnregistered, preferences.sortCards]);
 
   const statusTone = useMemo((): { label: string; tone: BadgeTone } => {
     if (!game) return { label: 'Loading', tone: 'neutral' };
@@ -163,6 +202,7 @@ export const PlayScreen: React.FC = () => {
     !game || !['in_progress', 'running', 'pre_game_countdown', 'checking_winners'].includes(game.status)
   );
 
+  const registeredCount = cards.filter((c) => c.isRegistered).length;
   const unregisteredCount = cards.filter((c) => !c.isRegistered && !c.isBlocked).length;
   const maxAllowed = game?.maxCardsPerPlayer ?? 10;
 
@@ -172,6 +212,22 @@ export const PlayScreen: React.FC = () => {
     setRefreshing(false);
   };
 
+  const handleCycleColumns = () => {
+    const nextCols: 2 | 3 | 4 =
+      activeColumns === 2 ? 3 : activeColumns === 3 ? 4 : 2;
+    updatePreferences({ boardColumns: nextCols });
+  };
+
+  const handleCycleSort = () => {
+    const nextSort =
+      preferences.sortCards === 'default'
+        ? 'registered'
+        : preferences.sortCards === 'registered'
+        ? 'marked'
+        : 'default';
+    updatePreferences({ sortCards: nextSort });
+  };
+
   const handleCopyCode = async () => {
     if (!game?.gameCode) return;
     await Clipboard.setStringAsync(game.gameCode);
@@ -179,14 +235,15 @@ export const PlayScreen: React.FC = () => {
     setTimeout(() => setCodeCopied(false), 1800);
   };
 
-  const handleGenerate = async () => {
+  const handleGenerateCount = async (quantity: number) => {
     setActionMsg(null);
     setBusyAction(true);
-    const res = await generateCards(genCount);
+    const res = await generateCards(quantity);
     setBusyAction(false);
     if (res.success) {
+      setGenerateOpen(false);
       setActionMsg({
-        text: `Generated ${res.count} card(s). Tap "Register Card" when registration opens.`,
+        text: `Generated ${res.count} card(s). Tap "Register Card" when registration is open.`,
         tone: 'success',
       });
     } else {
@@ -217,27 +274,23 @@ export const PlayScreen: React.FC = () => {
   };
 
   const handleDeleteCard = (cardId: string) => {
-    Alert.alert(
-      t.deleteCard,
-      t.confirmDelete,
-      [
-        { text: t.cancel, style: 'cancel' },
-        {
-          text: t.deleteCard,
-          style: 'destructive',
-          onPress: () => {
-            void (async () => {
-              setBusyCardId(cardId);
-              const res = await deleteCard(cardId);
-              setBusyCardId(null);
-              if (!res.success) {
-                setActionMsg({ text: res.error || 'Unable to delete card.', tone: 'error' });
-              }
-            })();
-          },
+    Alert.alert(t.deleteCard, t.confirmDelete, [
+      { text: t.cancel, style: 'cancel' },
+      {
+        text: t.deleteCard,
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setBusyCardId(cardId);
+            const res = await deleteCard(cardId);
+            setBusyCardId(null);
+            if (!res.success) {
+              setActionMsg({ text: res.error || 'Unable to delete card.', tone: 'error' });
+            }
+          })();
         },
-      ]
-    );
+      },
+    ]);
   };
 
   const handleClaimCard = async (cardId: string) => {
@@ -274,138 +327,159 @@ export const PlayScreen: React.FC = () => {
 
   const activeRule = game?.activeWinningRule || 'not_set';
   const ruleName = getRuleName(activeRule);
-  const rawAnnouncement = game?.announcements?.[0] || 'Next game';
+  const rawAnnouncement = game?.announcements?.[0] || '';
   const announcementText = game?.isServiceSuspended
     ? t.gameSuspended
-    : translateAnnouncement(rawAnnouncement, claimWindowSeconds);
+    : rawAnnouncement
+    ? translateAnnouncement(rawAnnouncement, claimWindowSeconds)
+    : '';
   const latestBall =
     game?.currentNumber ||
     (game?.calledNumbers?.length ? game.calledNumbers[game.calledNumbers.length - 1] : null);
+  const calledCount = game?.calledNumbers?.length ?? 0;
 
   return (
-    <ScrollView
-      style={styles.root}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.navy} />
-      }
-    >
-      {/* Top User Balance & Live Sync Strip */}
-      <View style={styles.topStrip}>
-        <View style={styles.balanceChip}>
-          <Text style={styles.balanceLabel}>{t.availableBalance}</Text>
-          <Text style={styles.balanceVal}>{(user?.balance ?? 0).toFixed(2)} ETB</Text>
-        </View>
-
-        <TouchableOpacity
-          onPress={reconnectRealtime}
-          style={styles.syncChip}
-          accessibilityLabel="Live connection status"
-        >
-          {sseStatus === 'connected' ? (
-            <Wifi size={14} color={COLORS.success} />
-          ) : (
-            <WifiOff size={14} color={COLORS.warning} />
-          )}
-          <Text style={styles.syncChipText}>
-            {sseStatus === 'connected' ? 'Live' : sseStatus === 'reconnecting' ? 'Reconnecting' : 'Sync'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Live Game Notification & Latest Ball Card */}
-      <View style={styles.liveCard}>
-        <View style={styles.liveHeaderRow}>
-          <View style={styles.liveTitleRow}>
-            <View style={styles.liveDot} />
-            <Text style={styles.liveCardLabel}>{t.liveNotification}</Text>
-          </View>
-          <View style={styles.badgeCluster}>
-            {game?.isServiceSuspended ? (
-              <Badge label={t.suspendedBadge} tone="danger" />
-            ) : (
-              <Badge
-                label={game?.registrationOpen ? t.cardRegistered : t.registrationClosed}
-                tone={game?.registrationOpen ? 'accent' : 'neutral'}
-              />
-            )}
-          </View>
-        </View>
-
-        <View style={styles.liveBodyRow}>
-          <View style={styles.announcementWrap}>
-            <Text style={styles.announcementText}>{announcementText}</Text>
-            {game?.claimWindowActive && claimWindowSeconds > 0 && (
-              <Badge label={`${t.claimWindow}: ${claimWindowSeconds}s`} tone="warning" />
-            )}
-            {game?.status === 'game_completed' && completionSeconds > 0 && (
-              <Badge label={`Next in ${completionSeconds}s`} tone="secondary" />
-            )}
-          </View>
-
-          {latestBall ? (
-            <View
-              style={[
-                styles.latestBallCircle,
-                { backgroundColor: BINGO_COLUMN_COLORS[latestBall.letter] || COLORS.navy },
-              ]}
-            >
-              <Text style={styles.latestBallLetter}>{latestBall.letter}</Text>
-              <Text style={styles.latestBallNum}>{latestBall.number}</Text>
-            </View>
-          ) : (
-            <View style={styles.emptyBallCircle}>
-              <Text style={styles.emptyBallText}>--</Text>
-            </View>
-          )}
-        </View>
-
-        {recentBalls.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.recentStrip}
+    <View style={[styles.root, { backgroundColor: palette.bg }]}>
+      {/* Compact Safe-Area Top Header */}
+      <View
+        style={[
+          styles.topHeader,
+          {
+            paddingTop: Math.max(8, insets.top + 4),
+            backgroundColor: palette.bg,
+          },
+        ]}
+      >
+        <View style={styles.brandLeft}>
+          <BrandMark size={32} showWordmark themeMode={themeMode} />
+          <TouchableOpacity
+            onPress={() => void onRefresh()}
+            disabled={refreshing}
+            style={styles.refreshIconBtn}
+            accessibilityLabel="Refresh game state"
           >
-            {recentBalls.map((ball) => (
-              <View
-                key={ball.number}
-                style={[
-                  styles.recentPill,
-                  { borderColor: BINGO_COLUMN_COLORS[ball.letter] || COLORS.border },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.recentPillLetter,
-                    { color: BINGO_COLUMN_COLORS[ball.letter] || COLORS.navy },
-                  ]}
-                >
-                  {ball.letter}
-                </Text>
-                <Text style={styles.recentPillNum}>{ball.number}</Text>
-              </View>
-            ))}
-          </ScrollView>
-        )}
-      </View>
+            {refreshing ? (
+              <ActivityIndicator size="small" color={palette.text} />
+            ) : (
+              <RefreshCw size={20} color={palette.text} />
+            )}
+          </TouchableOpacity>
+        </View>
 
-      {/* Collapsible Championship Board Card */}
-      <View style={styles.boardCard}>
-        <View style={styles.boardHeaderRow}>
-          <View style={styles.boardTitleRow}>
-            <View style={styles.trophyBox}>
-              <Trophy size={15} color={COLORS.navy} />
-            </View>
-            <Text style={styles.boardTitle}>
-              {language === 'am' ? 'የሻምፒዮንሺፕ ቦርድ' : 'Championship Board'}
-            </Text>
+        <View style={styles.headerActions}>
+          {/* Undo / Redo Pill */}
+          <View
+            style={[
+              styles.undoRedoPill,
+              { backgroundColor: palette.surface, borderColor: palette.border },
+            ]}
+          >
+            <TouchableOpacity
+              onPress={() => void undoLastMark()}
+              disabled={!canUndo}
+              style={[styles.undoBtn, !canUndo && styles.disabledOpacity]}
+              accessibilityLabel="Undo mark"
+            >
+              <Undo2 size={16} color={canUndo ? palette.text : palette.textSubtle} />
+            </TouchableOpacity>
+            <View style={[styles.pillDivider, { backgroundColor: palette.border }]} />
+            <TouchableOpacity
+              onPress={() => void redoLastMark()}
+              disabled={!canRedo}
+              style={[styles.undoBtn, !canRedo && styles.disabledOpacity]}
+              accessibilityLabel="Redo mark"
+            >
+              <Redo2 size={16} color={canRedo ? palette.text : palette.textSubtle} />
+            </TouchableOpacity>
           </View>
 
           <TouchableOpacity
-            onPress={() => setBoardExpanded((v) => !v)}
-            style={styles.moreBtn}
+            onPress={() => setSettingsOpen(true)}
+            style={styles.iconActionBtn}
+            accessibilityLabel="Open game settings"
           >
-            <Text style={styles.moreBtnText}>
+            <SlidersHorizontal size={19} color={palette.text} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={handleCycleColumns}
+            style={styles.iconActionBtn}
+            accessibilityLabel={`Switch card columns (current ${activeColumns})`}
+          >
+            <LayoutGrid size={19} color={palette.text} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => setSidebarOpen(true)}
+            style={[
+              styles.menuBtn,
+              SHADOWS.card,
+              { backgroundColor: palette.surface, borderColor: palette.border },
+            ]}
+            accessibilityLabel="Open player menu"
+          >
+            <Menu size={20} color={palette.text} />
+            {unreadNotificationsCount > 0 && (
+              <View style={[styles.menuDot, { backgroundColor: palette.violet }]} />
+            )}
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      <ScrollView
+        style={styles.flexOne}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingHorizontal: horizontalPad,
+            paddingBottom: Math.max(104, insets.bottom + 94),
+          },
+        ]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void onRefresh()}
+            tintColor={palette.royal}
+          />
+        }
+      >
+        {/* Compact Right-Aligned More / Less Toggle Pill */}
+        <View style={styles.moreToggleRow}>
+          <TouchableOpacity
+            onPress={reconnectRealtime}
+            style={[
+              styles.liveMiniChip,
+              { backgroundColor: palette.surface, borderColor: palette.border },
+            ]}
+            accessibilityLabel="Live connection status"
+          >
+            {sseStatus === 'connected' ? (
+              <Wifi size={12} color={palette.tealDark} />
+            ) : (
+              <WifiOff size={12} color={palette.warning} />
+            )}
+            <Text style={[styles.liveMiniText, { color: palette.textMuted }]}>
+              {sseStatus === 'connected'
+                ? 'Live'
+                : sseStatus === 'reconnecting'
+                ? 'Syncing'
+                : 'Offline'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => setBoardExpanded((v) => !v)}
+            style={[
+              styles.morePillBtn,
+              { backgroundColor: palette.surface, borderColor: palette.borderStrong },
+            ]}
+          >
+            {boardExpanded ? (
+              <ChevronUp size={14} color={palette.royal} />
+            ) : (
+              <ChevronDown size={14} color={palette.royal} />
+            )}
+            <Text style={[styles.morePillText, { color: palette.royal }]}>
               {boardExpanded
                 ? language === 'am'
                   ? 'አሳንስ'
@@ -414,301 +488,493 @@ export const PlayScreen: React.FC = () => {
                 ? 'ተጨማሪ'
                 : 'More'}
             </Text>
-            {boardExpanded ? (
-              <ChevronUp size={13} color={COLORS.navy} />
-            ) : (
-              <ChevronDown size={13} color={COLORS.navy} />
-            )}
           </TouchableOpacity>
         </View>
 
-        {boardExpanded && game && (
-          <View style={styles.boardBody}>
-            {/* Rule + Icon-Only Pattern Button */}
-            <View style={styles.boardSubRow}>
-              <View style={styles.ruleTextGroup}>
-                <Text style={styles.metaMuted}>
-                  {language === 'am' ? 'የጨዋታ ደንብ:' : 'Game Rule:'}
-                </Text>
-                <Text style={styles.metaStrong}>{ruleName}</Text>
-                {game.isRuleLocked && <Lock size={12} color={COLORS.textSubtle} />}
-              </View>
-              <TouchableOpacity
-                onPress={() => setShowPatternModal(true)}
-                style={styles.patternIconBtn}
-                accessibilityLabel="View winning pattern"
-              >
-                <HelpCircle size={15} color={COLORS.violet} />
-              </TouchableOpacity>
-            </View>
-
-            {/* Code + Status Side-by-Side */}
-            <View style={styles.boardSubRow}>
-              <TouchableOpacity onPress={handleCopyCode} style={styles.codeBtn}>
-                <Text style={styles.metaMuted}>{language === 'am' ? 'ኮድ:' : 'Code:'}</Text>
-                <Text style={styles.codeText}>{game.gameCode}</Text>
-                {codeCopied ? (
-                  <Check size={13} color={COLORS.success} />
-                ) : (
-                  <Copy size={13} color={COLORS.textSubtle} />
-                )}
-              </TouchableOpacity>
-
-              <View style={styles.statusGroup}>
-                <Text style={styles.metaMuted}>{language === 'am' ? 'ሁኔታ:' : 'Status:'}</Text>
-                <Badge label={statusTone.label} tone={statusTone.tone} />
-              </View>
-            </View>
-
-            {/* Metrics 2x2 Grid */}
-            <View style={styles.metricsGrid}>
-              <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>{t.pool}</Text>
-                <Text style={styles.metricValue}>{(game.totalPrizePool ?? 0).toFixed(2)} ETB</Text>
-              </View>
-              <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>{t.entry}</Text>
-                <Text style={styles.metricValue}>
-                  {game.entryPrice > 0 ? `${game.entryPrice.toFixed(2)} ETB` : 'Free'}
-                </Text>
-              </View>
-              <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>Called Balls</Text>
-                <Text style={styles.metricValue}>{game.calledNumbers.length} / 75</Text>
-              </View>
-              <View style={styles.metricCell}>
-                <Text style={styles.metricLabel}>Registered Cards</Text>
-                <Text style={styles.metricValue}>{game.registeredPlayersCount}</Text>
-              </View>
-            </View>
-
-            {/* 75-Ball Master Board */}
-            <View style={styles.masterBoardBox}>
-              <Text style={styles.sectionMiniTitle}>{t.masterBoardTitle}</Text>
-              <Board75View calledNumbers={game.calledNumbers} latestBall={latestBall} />
-            </View>
-
-            {/* Winners List */}
-            <View style={styles.winnersBox}>
-              <Text style={styles.sectionMiniTitle}>
-                {t.gameWinners} ({game.winners?.length || 0})
+        {/* Championship Game Status Panel */}
+        <View
+          style={[
+            styles.statusPanel,
+            SHADOWS.card,
+            { backgroundColor: palette.surface, borderColor: palette.border },
+          ]}
+        >
+          {/* Top Status Meta Strip */}
+          <View style={styles.statusTopRow}>
+            <View
+              style={[
+                styles.registeredPill,
+                {
+                  backgroundColor: palette.successTint,
+                  borderColor: palette.successBorder,
+                },
+              ]}
+            >
+              <Text style={[styles.registeredPillText, { color: palette.success }]}>
+                Registered Cards: {registeredCount}/{cards.length || maxAllowed}
               </Text>
-              {!game.winners || game.winners.length === 0 ? (
-                <Text style={styles.emptyWinners}>{t.noWinnersYet}</Text>
-              ) : (
-                <View style={styles.winnersList}>
-                  {game.winners.map((w) => (
-                    <TouchableOpacity
-                      key={w.id}
-                      onPress={() => setInspectWinner(w)}
-                      style={styles.winnerRow}
-                    >
-                      <View style={styles.winnerLeft}>
-                        <Award size={16} color={COLORS.navy} />
-                        <View>
-                          <Text style={styles.winnerName}>{w.displayName}</Text>
-                          <Text style={styles.winnerMeta}>
-                            #{getDisplayCardNumber(w.cardId)} · {w.winningPattern}
-                          </Text>
-                        </View>
-                      </View>
-                      <Text style={styles.winnerPrize}>+{w.prizeAmount.toFixed(2)} ETB</Text>
-                    </TouchableOpacity>
-                  ))}
+            </View>
+
+            <TouchableOpacity
+              onPress={() => setShowPatternModal(true)}
+              style={[
+                styles.ruleChip,
+                { backgroundColor: palette.surfaceAlt, borderColor: palette.borderStrong },
+              ]}
+              accessibilityLabel="View pattern hints"
+            >
+              <Lightbulb size={13} color={palette.violet} />
+              <Text style={[styles.ruleChipText, { color: palette.text }]} numberOfLines={1}>
+                {ruleName}
+              </Text>
+            </TouchableOpacity>
+
+            <View style={styles.drawnRow}>
+              <Text style={[styles.drawnLabel, { color: palette.textMuted }]}>Drawn</Text>
+              <Text style={[styles.drawnBig, { color: palette.text }]}>{calledCount}</Text>
+              <Text style={[styles.drawnTotal, { color: palette.textSubtle }]}>/ 75</Text>
+            </View>
+          </View>
+
+          {/* Main Status / Called Ball Display */}
+          {calledCount === 0 &&
+          countdownSeconds === 0 &&
+          !game?.claimWindowActive &&
+          !game?.isServiceSuspended ? (
+            <View style={styles.notCalledWrap}>
+              <Text style={[styles.notCalledText, { color: palette.textMuted }]}>
+                Not called yet
+              </Text>
+              <View style={styles.notCalledSubRow}>
+                <Badge label={statusTone.label} tone={statusTone.tone} themeMode={themeMode} />
+                {announcementText ? (
+                  <Text
+                    style={[styles.announcementInline, { color: palette.textSubtle }]}
+                    numberOfLines={1}
+                  >
+                    {announcementText}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          ) : (
+            <View style={styles.activeCallBody}>
+              <View style={styles.liveBodyRow}>
+                <View style={styles.announcementWrap}>
+                  <View style={styles.badgeCluster}>
+                    <Badge label={statusTone.label} tone={statusTone.tone} themeMode={themeMode} />
+                    {game?.claimWindowActive && claimWindowSeconds > 0 && (
+                      <Badge
+                        label={`${t.claimWindow}: ${claimWindowSeconds}s`}
+                        tone="warning"
+                        themeMode={themeMode}
+                      />
+                    )}
+                    {game?.status === 'game_completed' && completionSeconds > 0 && (
+                      <Badge
+                        label={`Next in ${completionSeconds}s`}
+                        tone="secondary"
+                        themeMode={themeMode}
+                      />
+                    )}
+                  </View>
+                  <Text style={[styles.announcementText, { color: palette.text }]}>
+                    {announcementText || statusTone.label}
+                  </Text>
                 </View>
+
+                {latestBall ? (
+                  <View
+                    style={[
+                      styles.latestBallCircle,
+                      {
+                        backgroundColor:
+                          BINGO_COLUMN_COLORS[latestBall.letter] || palette.navy,
+                      },
+                    ]}
+                  >
+                    <Text style={styles.latestBallLetter}>{latestBall.letter}</Text>
+                    <Text style={styles.latestBallNum}>{latestBall.number}</Text>
+                  </View>
+                ) : (
+                  <View
+                    style={[
+                      styles.emptyBallCircle,
+                      { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                    ]}
+                  >
+                    <Text style={[styles.emptyBallText, { color: palette.textSubtle }]}>--</Text>
+                  </View>
+                )}
+              </View>
+
+              {recentBalls.length > 0 && (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.recentStrip}
+                >
+                  {recentBalls.map((ball) => (
+                    <View
+                      key={ball.number}
+                      style={[
+                        styles.recentPill,
+                        {
+                          backgroundColor: palette.surfaceAlt,
+                          borderColor:
+                            BINGO_COLUMN_COLORS[ball.letter] || palette.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.recentPillLetter,
+                          { color: BINGO_COLUMN_COLORS[ball.letter] || palette.royal },
+                        ]}
+                      >
+                        {ball.letter}
+                      </Text>
+                      <Text style={[styles.recentPillNum, { color: palette.text }]}>
+                        {ball.number}
+                      </Text>
+                    </View>
+                  ))}
+                </ScrollView>
               )}
             </View>
-          </View>
-        )}
-      </View>
+          )}
 
-      {/* Card Controls & Generator */}
-      <View style={styles.controlsCard}>
-        <View style={styles.controlsHeader}>
-          <Text style={styles.controlsTitle}>
-            {t.myCards} ({cards.length}/{maxAllowed})
-          </Text>
-          <View style={styles.undoRedoRow}>
+          {/* Register All Banner inside Panel when applicable */}
+          {unregisteredCount > 0 && canRegister && (
             <TouchableOpacity
-              onPress={openSavedCardsModal}
-              style={styles.smallIconBtn}
-              accessibilityLabel="Restore saved cards"
+              onPress={() => void handleRegisterAll()}
+              disabled={busyAction}
+              activeOpacity={0.85}
+              style={[styles.regAllBtn, { backgroundColor: palette.tealDark }]}
             >
-              <ArchiveRestore size={15} color={COLORS.navy} />
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => void undoLastMark()}
-              disabled={!canUndo}
-              style={[styles.smallIconBtn, !canUndo && styles.disabledOpacity]}
-              accessibilityLabel="Undo mark"
-            >
-              <Undo2 size={15} color={COLORS.navy} />
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => void redoLastMark()}
-              disabled={!canRedo}
-              style={[styles.smallIconBtn, !canRedo && styles.disabledOpacity]}
-              accessibilityLabel="Redo mark"
-            >
-              <Redo2 size={15} color={COLORS.navy} />
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {/* Generate & Register Row */}
-        <View style={styles.genRow}>
-          <View style={styles.stepper}>
-            <TouchableOpacity
-              onPress={() => setGenCount((n) => Math.max(1, n - 1))}
-              style={styles.stepBtn}
-            >
-              <Text style={styles.stepBtnText}>-</Text>
-            </TouchableOpacity>
-            <Text style={styles.stepVal}>{genCount}</Text>
-            <TouchableOpacity
-              onPress={() => setGenCount((n) => Math.min(10, n + 1))}
-              style={styles.stepBtn}
-            >
-              <Text style={styles.stepBtnText}>+</Text>
-            </TouchableOpacity>
-          </View>
-
-          <TouchableOpacity
-            onPress={handleGenerate}
-            disabled={busyAction}
-            style={[styles.genBtn, busyAction && styles.disabledOpacity]}
-          >
-            {busyAction ? (
-              <ActivityIndicator size="small" color={COLORS.white} />
-            ) : (
-              <>
-                <Plus size={15} color={COLORS.white} />
-                <Text style={styles.genBtnText}>{t.generateCard}</Text>
-              </>
-            )}
-          </TouchableOpacity>
-        </View>
-
-        {unregisteredCount > 0 && canRegister && (
-          <TouchableOpacity
-            onPress={handleRegisterAll}
-            disabled={busyAction}
-            style={styles.regAllBtn}
-          >
-            <CheckCircle2 size={15} color={COLORS.white} />
-            <Text style={styles.genBtnText}>
-              {t.registerAll} ({unregisteredCount})
-            </Text>
-          </TouchableOpacity>
-        )}
-
-        {/* Auto-Complete & Filters */}
-        <View style={styles.autoCompleteRow}>
-          <View style={styles.autoCompleteTextWrap}>
-            <Text style={styles.autoCompleteTitle}>{t.autoSync}</Text>
-            <Text style={styles.autoCompleteSub}>{t.autoSyncDesc}</Text>
-          </View>
-          <Switch
-            value={preferences.autoCompleteEnabled}
-            onValueChange={(val) => updatePreferences({ autoCompleteEnabled: val })}
-            trackColor={{ false: COLORS.borderStrong, true: COLORS.teal }}
-            thumbColor={COLORS.white}
-          />
-        </View>
-
-        <View style={styles.filterRow}>
-          {(['all', 'registered', 'unregistered'] as CardFilter[]).map((f) => (
-            <TouchableOpacity
-              key={f}
-              onPress={() => setCardFilter(f)}
-              style={[styles.filterPill, cardFilter === f && styles.filterPillActive]}
-            >
-              <Text
-                style={[styles.filterPillText, cardFilter === f && styles.filterPillTextActive]}
-              >
-                {f === 'all'
-                  ? t.allCards
-                  : f === 'registered'
-                  ? t.registeredOnly
-                  : t.unregisteredOnly}
+              <CheckCircle2 size={15} color="#FFFFFF" />
+              <Text style={styles.regAllText}>
+                {t.registerAll} ({unregisteredCount})
               </Text>
             </TouchableOpacity>
-          ))}
-          <TouchableOpacity
-            onPress={() => setTwoColumns((v) => !v)}
-            style={styles.colToggleBtn}
-          >
-            <Text style={styles.colToggleText}>{twoColumns ? t.columns1 : t.columns2}</Text>
-          </TouchableOpacity>
+          )}
+
+          {/* Expandable Championship Details, 75-Ball Board & Winners */}
+          {boardExpanded && game && (
+            <View style={[styles.boardBody, { borderTopColor: palette.border }]}>
+              <View style={styles.boardSubRow}>
+                <View style={styles.ruleTextGroup}>
+                  <Text style={[styles.metaMuted, { color: palette.textSubtle }]}>
+                    {language === 'am' ? 'የጨዋታ ደንብ:' : 'Rule:'}
+                  </Text>
+                  <Text style={[styles.metaStrong, { color: palette.text }]}>{ruleName}</Text>
+                  {game.isRuleLocked && <Lock size={12} color={palette.textSubtle} />}
+                </View>
+
+                <TouchableOpacity
+                  onPress={() => setShowPatternModal(true)}
+                  style={[
+                    styles.patternIconBtn,
+                    { backgroundColor: palette.violetTint, borderColor: palette.violetBorder },
+                  ]}
+                  accessibilityLabel="Pattern hints"
+                >
+                  <HelpCircle size={15} color={palette.violet} />
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.boardSubRow}>
+                <TouchableOpacity
+                  onPress={() => void handleCopyCode()}
+                  style={[
+                    styles.codeBtn,
+                    { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[styles.metaMuted, { color: palette.textSubtle }]}>Code:</Text>
+                  <Text style={[styles.codeText, { color: palette.royal }]}>{game.gameCode}</Text>
+                  {codeCopied ? (
+                    <Check size={13} color={palette.success} />
+                  ) : (
+                    <Copy size={13} color={palette.textSubtle} />
+                  )}
+                </TouchableOpacity>
+
+                <Badge label={statusTone.label} tone={statusTone.tone} themeMode={themeMode} />
+              </View>
+
+              <View style={styles.metricsGrid}>
+                <View
+                  style={[
+                    styles.metricCell,
+                    { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[styles.metricLabel, { color: palette.textSubtle }]}>{t.pool}</Text>
+                  <Text style={[styles.metricValue, { color: palette.text }]}>
+                    {(game.totalPrizePool ?? 0).toFixed(2)} ETB
+                  </Text>
+                </View>
+
+                <View
+                  style={[
+                    styles.metricCell,
+                    { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[styles.metricLabel, { color: palette.textSubtle }]}>{t.entry}</Text>
+                  <Text style={[styles.metricValue, { color: palette.text }]}>
+                    {game.entryPrice > 0 ? `${game.entryPrice.toFixed(2)} ETB` : 'Free'}
+                  </Text>
+                </View>
+
+                <View
+                  style={[
+                    styles.metricCell,
+                    { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[styles.metricLabel, { color: palette.textSubtle }]}>
+                    Total Reg. Players
+                  </Text>
+                  <Text style={[styles.metricValue, { color: palette.text }]}>
+                    {game.registeredPlayersCount}
+                  </Text>
+                </View>
+
+                <View
+                  style={[
+                    styles.metricCell,
+                    { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                  ]}
+                >
+                  <Text style={[styles.metricLabel, { color: palette.textSubtle }]}>My Cards</Text>
+                  <Text style={[styles.metricValue, { color: palette.text }]}>
+                    {cards.length} / {maxAllowed}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.masterBoardBox}>
+                <Text style={[styles.sectionMiniTitle, { color: palette.text }]}>
+                  {t.masterBoardTitle}
+                </Text>
+                <Board75View
+                  calledNumbers={game.calledNumbers}
+                  latestBall={latestBall}
+                  themeMode={themeMode}
+                />
+              </View>
+
+              <View style={styles.winnersBox}>
+                <Text style={[styles.sectionMiniTitle, { color: palette.text }]}>
+                  {t.gameWinners} ({game.winners?.length || 0})
+                </Text>
+                {!game.winners || game.winners.length === 0 ? (
+                  <Text style={[styles.emptyWinners, { color: palette.textSubtle }]}>
+                    {t.noWinnersYet}
+                  </Text>
+                ) : (
+                  <View style={styles.winnersList}>
+                    {game.winners.map((w) => (
+                      <TouchableOpacity
+                        key={w.id}
+                        onPress={() => setInspectWinner(w)}
+                        style={[
+                          styles.winnerRow,
+                          { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                        ]}
+                      >
+                        <View style={styles.winnerLeft}>
+                          <Award size={16} color={palette.tealDark} />
+                          <View>
+                            <Text style={[styles.winnerName, { color: palette.text }]}>
+                              {w.displayName}
+                            </Text>
+                            <Text style={[styles.winnerMeta, { color: palette.textSubtle }]}>
+                              #{getDisplayCardNumber(w.cardId)} · {w.winningPattern}
+                            </Text>
+                          </View>
+                        </View>
+                        <Text style={[styles.winnerPrize, { color: palette.success }]}>
+                          +{w.prizeAmount.toFixed(2)} ETB
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
+              </View>
+            </View>
+          )}
         </View>
 
+        {/* Action Feedback Banner */}
         {actionMsg && (
           <View
             style={[
               styles.feedbackBanner,
-              actionMsg.tone === 'success' ? styles.feedbackSuccess : styles.feedbackError,
+              {
+                backgroundColor:
+                  actionMsg.tone === 'success' ? palette.successTint : palette.dangerTint,
+                borderColor:
+                  actionMsg.tone === 'success' ? palette.successBorder : palette.dangerBorder,
+              },
             ]}
           >
             <Text
-              style={
-                actionMsg.tone === 'success' ? styles.feedbackSuccessText : styles.feedbackErrorText
-              }
+              style={[
+                styles.feedbackText,
+                {
+                  color: actionMsg.tone === 'success' ? palette.success : palette.danger,
+                },
+              ]}
             >
               {actionMsg.text}
             </Text>
+            <TouchableOpacity onPress={() => setActionMsg(null)}>
+              <X size={15} color={actionMsg.tone === 'success' ? palette.success : palette.danger} />
+            </TouchableOpacity>
           </View>
         )}
-      </View>
 
-      {/* Cards Grid */}
-      {loading && cards.length === 0 ? (
-        <View style={styles.emptyCardsBox}>
-          <ActivityIndicator size="large" color={COLORS.navy} />
-          <Text style={styles.emptyCardsSub}>Loading live Bingo cards...</Text>
-        </View>
-      ) : filteredCards.length === 0 ? (
-        <View style={styles.emptyCardsBox}>
-          <Sparkles size={26} color={COLORS.violet} />
-          <Text style={styles.emptyCardsTitle}>No Bingo Cards Yet</Text>
-          <Text style={styles.emptyCardsSub}>
-            Tap "Generate Card" above to get up to {maxAllowed} active cards for today's tournament.
-          </Text>
-        </View>
-      ) : (
-        <View style={twoColumns ? styles.cardsGridTwoCol : styles.cardsGridOneCol}>
-          {filteredCards.map((card) => (
-            <View
-              key={card.id}
-              style={twoColumns ? styles.cardHalfWidth : styles.cardFullWidth}
-            >
-              <BingoCardView
-                card={card}
-                calledSet={calledSet}
-                compact={twoColumns && !isTablet}
-                canRegister={canRegister}
-                canClaim={canClaim}
-                canDelete={!card.isRegistered || canDeleteUnactive}
-                busyAction={busyCardId === card.id}
-                onToggleCell={(id, r, c) => void toggleMarkCell(id, r, c)}
-                onRegister={(id) => void handleRegisterCard(id)}
-                onDelete={handleDeleteCard}
-                onClaim={(id) => void handleClaimCard(id)}
-              />
-            </View>
-          ))}
-        </View>
-      )}
+        {/* My Bingo Cards Grid */}
+        {loading && cards.length === 0 ? (
+          <View
+            style={[
+              styles.emptyCardsBox,
+              { backgroundColor: palette.surface, borderColor: palette.borderStrong },
+            ]}
+          >
+            <ActivityIndicator size="large" color={palette.royal} />
+            <Text style={[styles.emptyCardsSub, { color: palette.textSubtle }]}>
+              Loading live Bingo cards...
+            </Text>
+          </View>
+        ) : visibleCards.length === 0 ? (
+          <View
+            style={[
+              styles.emptyCardsBox,
+              { backgroundColor: palette.surface, borderColor: palette.borderStrong },
+            ]}
+          >
+            <Sparkles size={28} color={palette.violet} />
+            <Text style={[styles.emptyCardsTitle, { color: palette.text }]}>
+              {preferences.hideUnregistered && cards.length > 0
+                ? 'No Registered Cards Shown'
+                : 'No Bingo Cards Yet'}
+            </Text>
+            <Text style={[styles.emptyCardsSub, { color: palette.textSubtle }]}>
+              {preferences.hideUnregistered && cards.length > 0
+                ? 'Unregistered cards are hidden in Game Settings, or register your cards first.'
+                : `Tap the blue + button below to generate up to ${maxAllowed} cards for this round.`}
+            </Text>
+          </View>
+        ) : (
+          <View style={[styles.cardsGrid, { gap: gridGap }]}>
+            {visibleCards.map((card) => (
+              <View key={card.id} style={{ width: cardWidth }}>
+                <BingoCardView
+                  card={card}
+                  calledSet={calledSet}
+                  columnsCount={activeColumns}
+                  cardWidth={cardWidth}
+                  themeMode={themeMode}
+                  canRegister={canRegister}
+                  canClaim={canClaim}
+                  canDelete={!card.isRegistered || canDeleteUnactive}
+                  busyAction={busyCardId === card.id}
+                  onToggleCell={(id, r, c) => void toggleMarkCell(id, r, c)}
+                  onRegister={(id) => void handleRegisterCard(id)}
+                  onDelete={handleDeleteCard}
+                  onClaim={(id) => void handleClaimCard(id)}
+                />
+              </View>
+            ))}
+          </View>
+        )}
+      </ScrollView>
 
-      {/* Pattern Diagram Modal */}
+      {/* Floating Royal Blue + Button (Anchored cleanly with bottom padding on ScrollView) */}
+      <TouchableOpacity
+        onPress={() => setGenerateOpen(true)}
+        activeOpacity={0.88}
+        style={[
+          styles.fabBtn,
+          SHADOWS.floating,
+          {
+            backgroundColor: palette.royal,
+            bottom: Math.max(18, insets.bottom + 14),
+          },
+        ]}
+        accessibilityLabel="Add Bingo cards"
+      >
+        <Plus size={26} color="#FFFFFF" strokeWidth={2.5} />
+      </TouchableOpacity>
+
+      {/* Slide-out Player Sidebar */}
+      <PlayerSidebar
+        visible={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        onNavigate={(screen, params) => {
+          navigation.navigate(screen as any, params as any);
+        }}
+      />
+
+      {/* Game Settings Bottom Sheet */}
+      <GameSettingsModal
+        visible={settingsOpen}
+        themeMode={themeMode}
+        activeColumns={activeColumns}
+        boardColumnsPref={preferences.boardColumns}
+        sortCards={preferences.sortCards}
+        autoCompleteEnabled={preferences.autoCompleteEnabled}
+        hideUnregistered={preferences.hideUnregistered}
+        soundEnabled={preferences.soundEnabled}
+        voiceCallerEnabled={preferences.voiceCallerEnabled}
+        vibrationEnabled={preferences.vibrationEnabled}
+        canRegisterAll={canRegister}
+        unregisteredCount={unregisteredCount}
+        onSelectColumns={(cols) => updatePreferences({ boardColumns: cols })}
+        onCycleSort={handleCycleSort}
+        onToggleAutoComplete={(val) => updatePreferences({ autoCompleteEnabled: val })}
+        onToggleHideUnregistered={(val) => updatePreferences({ hideUnregistered: val })}
+        onToggleSound={(val) => updatePreferences({ soundEnabled: val })}
+        onToggleVoice={(val) => updatePreferences({ voiceCallerEnabled: val })}
+        onToggleVibration={(val) => updatePreferences({ vibrationEnabled: val })}
+        onRegisterAll={() => void handleRegisterAll()}
+        onClearMarks={() => void clearAllMarks()}
+        onOpenSavedCards={() => void openSavedCardsModal()}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* Generate Cards Bottom Sheet */}
+      <GenerateCardsModal
+        visible={generateOpen}
+        themeMode={themeMode}
+        currentCount={cards.length}
+        maxAllowed={maxAllowed}
+        entryPrice={game?.entryPrice ?? 0}
+        busy={busyAction}
+        onGenerate={handleGenerateCount}
+        onOpenSavedCards={() => void openSavedCardsModal()}
+        onClose={() => setGenerateOpen(false)}
+      />
+
+      {/* Pattern Hints Bottom Sheet */}
       <PatternPreviewModal
         visible={showPatternModal}
         pattern={activeRule}
         ruleName={ruleName}
+        themeMode={themeMode}
         onClose={() => setShowPatternModal(false)}
       />
 
-      {/* Winner Card Inspection Modal */}
-      <WinnerInspectModal winner={inspectWinner} onClose={() => setInspectWinner(null)} />
+      {/* Winner Card Inspection Bottom Sheet */}
+      <WinnerInspectModal
+        winner={inspectWinner}
+        themeMode={themeMode}
+        onClose={() => setInspectWinner(null)}
+      />
 
       {/* Saved / Archived Cards Restore Modal */}
       <Modal
@@ -717,29 +983,58 @@ export const PlayScreen: React.FC = () => {
         animationType="slide"
         onRequestClose={() => setSavedModalOpen(false)}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+        <View style={[styles.sheetBackdrop, { backgroundColor: palette.backdrop }]}>
+          <TouchableOpacity
+            style={styles.flexOne}
+            activeOpacity={1}
+            onPress={() => setSavedModalOpen(false)}
+          />
+          <View
+            style={[
+              styles.modalSheet,
+              {
+                backgroundColor: palette.surface,
+                paddingBottom: Math.max(20, insets.bottom + 12),
+              },
+            ]}
+          >
+            <View style={[styles.dragHandle, { backgroundColor: palette.borderStrong }]} />
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Saved Card History</Text>
-              <TouchableOpacity onPress={() => setSavedModalOpen(false)}>
-                <X size={20} color={COLORS.textMuted} />
+              <Text style={[styles.modalTitle, { color: palette.text }]}>Saved Card History</Text>
+              <TouchableOpacity
+                onPress={() => setSavedModalOpen(false)}
+                style={[styles.closeCircle, { backgroundColor: palette.surfaceAlt }]}
+              >
+                <X size={18} color={palette.textMuted} />
               </TouchableOpacity>
             </View>
             {loadingSaved ? (
-              <ActivityIndicator style={{ padding: 24 }} color={COLORS.navy} />
+              <ActivityIndicator style={{ padding: 24 }} color={palette.royal} />
             ) : savedCards.length === 0 ? (
-              <Text style={styles.emptyWinners}>No archived cards available to restore.</Text>
+              <Text style={[styles.emptyWinners, { color: palette.textSubtle }]}>
+                No archived cards available to restore.
+              </Text>
             ) : (
               <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: 8 }}>
                 {savedCards.map((sc) => (
-                  <View key={sc.id} style={styles.savedRow}>
+                  <View
+                    key={sc.id}
+                    style={[
+                      styles.savedRow,
+                      { backgroundColor: palette.surfaceAlt, borderColor: palette.border },
+                    ]}
+                  >
                     <View>
-                      <Text style={styles.winnerName}>#{getDisplayCardNumber(sc.id)}</Text>
-                      <Text style={styles.winnerMeta}>{sc.cardDateString}</Text>
+                      <Text style={[styles.winnerName, { color: palette.text }]}>
+                        #{getDisplayCardNumber(sc.id)}
+                      </Text>
+                      <Text style={[styles.winnerMeta, { color: palette.textSubtle }]}>
+                        {sc.cardDateString}
+                      </Text>
                     </View>
                     <TouchableOpacity
                       onPress={() => void handleRestoreSaved(sc.id)}
-                      style={styles.restoreBtn}
+                      style={[styles.restoreBtn, { backgroundColor: palette.royal }]}
                     >
                       <Text style={styles.restoreBtnText}>Restore</Text>
                     </TouchableOpacity>
@@ -758,22 +1053,27 @@ export const PlayScreen: React.FC = () => {
         animationType="fade"
         onRequestClose={dismissClaimFeedback}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+        <View style={[styles.centerBackdrop, { backgroundColor: palette.backdrop }]}>
+          <View style={[styles.dialogCard, { backgroundColor: palette.surface }]}>
             <Text
               style={[
                 styles.modalTitle,
                 {
                   color:
-                    claimFeedback?.type === 'success' ? COLORS.success : COLORS.danger,
+                    claimFeedback?.type === 'success' ? palette.success : palette.danger,
                 },
               ]}
             >
               {claimFeedback?.title}
             </Text>
-            <Text style={styles.feedbackModalBody}>{claimFeedback?.message}</Text>
-            <TouchableOpacity onPress={dismissClaimFeedback} style={styles.genBtn}>
-              <Text style={styles.genBtnText}>{t.close}</Text>
+            <Text style={[styles.feedbackModalBody, { color: palette.textMuted }]}>
+              {claimFeedback?.message}
+            </Text>
+            <TouchableOpacity
+              onPress={dismissClaimFeedback}
+              style={[styles.dialogBtn, { backgroundColor: palette.royal }]}
+            >
+              <Text style={styles.dialogBtnText}>{t.close}</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -786,109 +1086,223 @@ export const PlayScreen: React.FC = () => {
         animationType="fade"
         onRequestClose={dismissCelebration}
       >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+        <View style={[styles.centerBackdrop, { backgroundColor: palette.backdrop }]}>
+          <View style={[styles.dialogCard, { backgroundColor: palette.surface }]}>
             <View style={{ alignItems: 'center', gap: 10 }}>
-              <Trophy size={42} color={COLORS.teal} />
-              <Text style={styles.celebTitle}>BINGO WINNER!</Text>
-              <Text style={styles.celebSub}>
+              <View style={[styles.celebIconCircle, { backgroundColor: palette.tealTint }]}>
+                <Trophy size={36} color={palette.tealDark} />
+              </View>
+              <Text style={[styles.celebTitle, { color: palette.text }]}>BINGO WINNER!</Text>
+              <Text style={[styles.celebSub, { color: palette.textMuted }]}>
                 Card #{celebrationWinner ? getDisplayCardNumber(celebrationWinner.cardId) : ''} won{' '}
                 {celebrationWinner?.prizeAmount.toFixed(2)} ETB ({celebrationWinner?.winningPattern})
               </Text>
             </View>
-            <TouchableOpacity onPress={dismissCelebration} style={styles.genBtn}>
-              <Text style={styles.genBtnText}>Awesome!</Text>
+            <TouchableOpacity
+              onPress={dismissCelebration}
+              style={[styles.dialogBtn, { backgroundColor: palette.violet }]}
+            >
+              <Text style={styles.dialogBtnText}>Awesome!</Text>
             </TouchableOpacity>
           </View>
         </View>
       </Modal>
-    </ScrollView>
+    </View>
   );
 };
 
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: COLORS.bg,
   },
-  content: {
-    padding: 12,
-    gap: 12,
-    paddingBottom: 28,
+  flexOne: {
+    flex: 1,
   },
-  topStrip: {
+  topHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-  },
-  balanceChip: {
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.md,
     paddingHorizontal: 12,
-    paddingVertical: 7,
+    paddingBottom: 8,
+    gap: 8,
+  },
+  brandLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
+    flexShrink: 1,
   },
-  balanceLabel: {
-    color: '#BFDBFE',
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  balanceVal: {
-    color: COLORS.white,
-    fontSize: 14,
-    fontWeight: '900',
-  },
-  syncChip: {
-    flexDirection: 'row',
+  refreshIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
-    gap: 5,
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADII.md,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
+    justifyContent: 'center',
   },
-  syncChipText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.textMuted,
-  },
-  liveCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 12,
-    gap: 10,
-  },
-  liveHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  liveTitleRow: {
+  headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  liveDot: {
+  undoRedoPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: RADII.full,
+    borderWidth: 1,
+    paddingHorizontal: 4,
+    height: 36,
+  },
+  undoBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  pillDivider: {
+    width: 1,
+    height: 16,
+  },
+  disabledOpacity: {
+    opacity: 0.4,
+  },
+  iconActionBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  menuDot: {
+    position: 'absolute',
+    top: 7,
+    right: 7,
     width: 8,
     height: 8,
     borderRadius: 4,
-    backgroundColor: COLORS.teal,
   },
-  liveCardLabel: {
+  scrollContent: {
+    gap: 10,
+    paddingTop: 2,
+  },
+  moreToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  liveMiniChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: RADII.full,
+    borderWidth: 1,
+  },
+  liveMiniText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  morePillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: RADII.full,
+    borderWidth: 1,
+  },
+  morePillText: {
     fontSize: 12,
     fontWeight: '800',
-    color: COLORS.navy,
   },
-  badgeCluster: {
+  statusPanel: {
+    borderRadius: RADII.xl,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  statusTopRow: {
     flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 6,
+    flexWrap: 'wrap',
+  },
+  registeredPill: {
+    borderRadius: RADII.full,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  registeredPillText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  ruleChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderRadius: RADII.full,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    maxWidth: 155,
+  },
+  ruleChipText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  drawnRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 3,
+    marginLeft: 'auto',
+  },
+  drawnLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  drawnBig: {
+    fontSize: 18,
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
+  },
+  drawnTotal: {
+    fontSize: 11.5,
+    fontWeight: '700',
+  },
+  notCalledWrap: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 14,
+    gap: 8,
+  },
+  notCalledText: {
+    fontSize: 15.5,
+    fontWeight: '700',
+  },
+  notCalledSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+  },
+  announcementInline: {
+    fontSize: 12,
+    fontWeight: '600',
+    maxWidth: 220,
+  },
+  activeCallBody: {
+    gap: 10,
   },
   liveBodyRow: {
     flexDirection: 'row',
@@ -900,10 +1314,14 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 6,
   },
+  badgeCluster: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
   announcementText: {
-    fontSize: 15,
+    fontSize: 14.5,
     fontWeight: '800',
-    color: COLORS.text,
   },
   latestBallCircle: {
     width: 56,
@@ -913,29 +1331,27 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   latestBallLetter: {
-    color: COLORS.white,
+    color: '#FFFFFF',
     fontSize: 11,
     fontWeight: '800',
     lineHeight: 13,
   },
   latestBallNum: {
-    color: COLORS.white,
+    color: '#FFFFFF',
     fontSize: 20,
     fontWeight: '900',
     lineHeight: 22,
+    fontVariant: ['tabular-nums'],
   },
   emptyBallCircle: {
     width: 56,
     height: 56,
     borderRadius: 28,
-    backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1,
-    borderColor: COLORS.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
   emptyBallText: {
-    color: COLORS.textSubtle,
     fontWeight: '800',
   },
   recentStrip: {
@@ -948,8 +1364,7 @@ const styles = StyleSheet.create({
     gap: 3,
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: RADII.sm,
-    backgroundColor: COLORS.bg,
+    borderRadius: RADII.full,
     borderWidth: 1,
   },
   recentPillLetter: {
@@ -959,62 +1374,24 @@ const styles = StyleSheet.create({
   recentPillNum: {
     fontSize: 12,
     fontWeight: '800',
-    color: COLORS.text,
+    fontVariant: ['tabular-nums'],
   },
-  boardCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    overflow: 'hidden',
-  },
-  boardHeaderRow: {
+  regAllBtn: {
+    borderRadius: RADII.full,
+    paddingVertical: 9,
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-  },
-  boardTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  trophyBox: {
-    width: 26,
-    height: 26,
-    borderRadius: 7,
-    backgroundColor: COLORS.blueTint,
-    borderWidth: 1,
-    borderColor: COLORS.blueBorder,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
   },
-  boardTitle: {
-    fontSize: 14,
+  regAllText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
     fontWeight: '800',
-    color: COLORS.text,
-  },
-  moreBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    borderWidth: 1,
-    borderColor: COLORS.borderStrong,
-    borderRadius: RADII.sm,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    backgroundColor: COLORS.bg,
-  },
-  moreBtnText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.navy,
   },
   boardBody: {
     borderTopWidth: 1,
-    borderTopColor: COLORS.border,
-    padding: 12,
+    paddingTop: 10,
     gap: 10,
   },
   boardSubRow: {
@@ -1032,21 +1409,17 @@ const styles = StyleSheet.create({
   },
   metaMuted: {
     fontSize: 12,
-    color: COLORS.textSubtle,
     fontWeight: '600',
   },
   metaStrong: {
     fontSize: 13,
-    color: COLORS.text,
     fontWeight: '800',
   },
   patternIconBtn: {
-    width: 28,
-    height: 28,
-    borderRadius: RADII.sm,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.surfaceAlt,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1054,22 +1427,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADII.sm,
-    paddingHorizontal: 8,
+    borderRadius: RADII.full,
+    paddingHorizontal: 10,
     paddingVertical: 5,
   },
   codeText: {
     fontSize: 12,
     fontWeight: '800',
-    color: COLORS.navy,
-  },
-  statusGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
   },
   metricsGrid: {
     flexDirection: 'row',
@@ -1078,39 +1443,34 @@ const styles = StyleSheet.create({
   },
   metricCell: {
     width: '48.5%',
-    backgroundColor: COLORS.bg,
     borderWidth: 1,
-    borderColor: COLORS.border,
     borderRadius: RADII.md,
     padding: 10,
   },
   metricLabel: {
     fontSize: 11,
-    color: COLORS.textSubtle,
     fontWeight: '600',
   },
   metricValue: {
-    fontSize: 13,
+    fontSize: 13.5,
     fontWeight: '800',
-    color: COLORS.navy,
     marginTop: 2,
+    fontVariant: ['tabular-nums'],
   },
   masterBoardBox: {
     gap: 6,
-    paddingTop: 4,
+    paddingTop: 2,
   },
   sectionMiniTitle: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '800',
-    color: COLORS.text,
   },
   winnersBox: {
     gap: 6,
-    paddingTop: 4,
+    paddingTop: 2,
   },
   emptyWinners: {
     fontSize: 12,
-    color: COLORS.textSubtle,
     textAlign: 'center',
     paddingVertical: 10,
   },
@@ -1121,9 +1481,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: COLORS.bg,
     borderWidth: 1,
-    borderColor: COLORS.border,
     borderRadius: RADII.md,
     padding: 10,
   },
@@ -1135,193 +1493,34 @@ const styles = StyleSheet.create({
   winnerName: {
     fontSize: 13,
     fontWeight: '800',
-    color: COLORS.text,
   },
   winnerMeta: {
     fontSize: 11,
-    color: COLORS.textSubtle,
   },
   winnerPrize: {
     fontSize: 13,
     fontWeight: '800',
-    color: COLORS.success,
-  },
-  controlsCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 12,
-    gap: 10,
-  },
-  controlsHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  controlsTitle: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: COLORS.text,
-  },
-  undoRedoRow: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  smallIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: RADII.sm,
-    backgroundColor: COLORS.surfaceAlt,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  disabledOpacity: {
-    opacity: 0.45,
-  },
-  genRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  stepper: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: COLORS.bg,
-    borderWidth: 1,
-    borderColor: COLORS.borderStrong,
-    borderRadius: RADII.md,
-  },
-  stepBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-  },
-  stepBtnText: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.navy,
-  },
-  stepVal: {
-    minWidth: 24,
-    textAlign: 'center',
-    fontSize: 14,
-    fontWeight: '800',
-    color: COLORS.text,
-  },
-  genBtn: {
-    flex: 1,
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.md,
-    paddingVertical: 11,
-    paddingHorizontal: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  genBtnText: {
-    color: COLORS.white,
-    fontSize: 13,
-    fontWeight: '800',
-  },
-  regAllBtn: {
-    backgroundColor: COLORS.tealDark,
-    borderRadius: RADII.md,
-    paddingVertical: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  autoCompleteRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: COLORS.bg,
-    borderRadius: RADII.md,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  autoCompleteTextWrap: {
-    flex: 1,
-    paddingRight: 8,
-  },
-  autoCompleteTitle: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
-  autoCompleteSub: {
-    fontSize: 11,
-    color: COLORS.textSubtle,
-  },
-  filterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  filterPill: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: RADII.sm,
-    backgroundColor: COLORS.surfaceAlt,
-  },
-  filterPillActive: {
-    backgroundColor: COLORS.navy,
-  },
-  filterPillText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.textMuted,
-  },
-  filterPillTextActive: {
-    color: COLORS.white,
-  },
-  colToggleBtn: {
-    marginLeft: 'auto',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: RADII.sm,
-    borderWidth: 1,
-    borderColor: COLORS.borderStrong,
-  },
-  colToggleText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: COLORS.navy,
+    fontVariant: ['tabular-nums'],
   },
   feedbackBanner: {
     borderRadius: RADII.md,
-    padding: 9,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
     borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  feedbackSuccess: {
-    backgroundColor: COLORS.successTint,
-    borderColor: COLORS.successBorder,
-  },
-  feedbackError: {
-    backgroundColor: COLORS.dangerTint,
-    borderColor: COLORS.dangerBorder,
-  },
-  feedbackSuccessText: {
-    color: COLORS.success,
+  feedbackText: {
+    flex: 1,
     fontSize: 12,
-    fontWeight: '600',
-  },
-  feedbackErrorText: {
-    color: COLORS.danger,
-    fontSize: 12,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   emptyCardsBox: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
+    borderRadius: RADII.xl,
     borderWidth: 1,
     borderStyle: 'dashed',
-    borderColor: COLORS.borderStrong,
     padding: 28,
     alignItems: 'center',
     gap: 8,
@@ -1329,38 +1528,42 @@ const styles = StyleSheet.create({
   emptyCardsTitle: {
     fontSize: 15,
     fontWeight: '800',
-    color: COLORS.text,
   },
   emptyCardsSub: {
-    fontSize: 12,
-    color: COLORS.textSubtle,
+    fontSize: 12.5,
     textAlign: 'center',
+    lineHeight: 18,
   },
-  cardsGridOneCol: {
-    gap: 12,
-  },
-  cardsGridTwoCol: {
+  cardsGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
   },
-  cardFullWidth: {
-    width: '100%',
-  },
-  cardHalfWidth: {
-    width: '48.8%',
-  },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+  fabBtn: {
+    position: 'absolute',
+    right: 16,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    alignItems: 'center',
     justifyContent: 'center',
-    padding: 20,
   },
-  modalCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.xl,
-    padding: 18,
-    gap: 14,
+  sheetBackdrop: {
+    flex: 1,
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    gap: 12,
+  },
+  dragHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 4,
   },
   modalHeader: {
     flexDirection: 'row',
@@ -1368,45 +1571,74 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   modalTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.text,
+    fontSize: 17,
+    fontWeight: '900',
+  },
+  closeCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   savedRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: COLORS.bg,
     borderWidth: 1,
-    borderColor: COLORS.border,
     borderRadius: RADII.md,
     padding: 10,
   },
   restoreBtn: {
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    borderRadius: RADII.full,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
   },
   restoreBtnText: {
-    color: COLORS.white,
+    color: '#FFFFFF',
     fontSize: 12,
-    fontWeight: '700',
+    fontWeight: '800',
+  },
+  centerBackdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    padding: 20,
+  },
+  dialogCard: {
+    borderRadius: RADII.xl,
+    padding: 20,
+    gap: 14,
   },
   feedbackModalBody: {
-    fontSize: 13,
+    fontSize: 13.5,
     lineHeight: 19,
-    color: COLORS.textMuted,
+  },
+  dialogBtn: {
+    minHeight: 46,
+    borderRadius: RADII.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  dialogBtnText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '800',
+  },
+  celebIconCircle: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   celebTitle: {
     fontSize: 22,
     fontWeight: '900',
-    color: COLORS.navy,
   },
   celebSub: {
-    fontSize: 13,
+    fontSize: 13.5,
     textAlign: 'center',
-    color: COLORS.textMuted,
     fontWeight: '600',
+    lineHeight: 19,
   },
 });

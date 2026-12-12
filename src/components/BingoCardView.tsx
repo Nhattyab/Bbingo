@@ -34,7 +34,7 @@ interface BingoCardViewProps {
   onToggleAutoComplete?: () => void;
   onSetSortBy?: (sort: 'id' | 'recent' | 'registration' | 'marked') => void;
   onToggleMark: (cardId: string, row: number, col: number, currentMarked: boolean) => void;
-  onRegisterCard: (cardId: string) => Promise<void>;
+  onRegisterCard: (cardId: string) => Promise<boolean | void>;
   onRegisterAllCards: () => Promise<void>;
   onClaimBingo: (cardId: string) => Promise<void>;
   onPromptDeleteCard: (card: BingoCard) => void;

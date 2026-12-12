@@ -407,7 +407,10 @@ export const WalletsModal: React.FC<WalletsModalProps> = ({
         const wData = await wRes.json();
         if (wData.wallet) {
           setWalletSnapshot(wData.wallet);
-          if (typeof wData.wallet.availableBalance === 'number') {
+          if (
+            typeof wData.wallet.availableBalance === 'number' &&
+            wData.wallet.availableBalance !== user?.balance
+          ) {
             onBalanceUpdated?.(wData.wallet.availableBalance);
           }
         }
@@ -424,7 +427,7 @@ export const WalletsModal: React.FC<WalletsModalProps> = ({
     } finally {
       if (isMountedRef.current) setLoadingWithdrawals(false);
     }
-  }, [user?.id, onBalanceUpdated]);
+  }, [user?.id, user?.balance, onBalanceUpdated]);
 
   const loadLedgerHistory = useCallback(async () => {
     if (!user?.id) return;
@@ -453,12 +456,12 @@ export const WalletsModal: React.FC<WalletsModalProps> = ({
   useEffect(() => {
     if (!isOpen || !user?.id) return;
     void loadWalletAndWithdrawals();
-  }, [isOpen, user?.id, loadWalletAndWithdrawals]);
+  }, [isOpen, user?.id, user?.balance, loadWalletAndWithdrawals]);
 
   useEffect(() => {
     if (!isOpen || !user?.id || activeWalletTab !== 'history') return;
     void loadLedgerHistory();
-  }, [isOpen, user?.id, activeWalletTab, loadLedgerHistory]);
+  }, [isOpen, user?.id, user?.balance, activeWalletTab, loadLedgerHistory]);
 
   // Reset transient verification state when modal closes
   useEffect(() => {
@@ -1226,6 +1229,7 @@ export const WalletsModal: React.FC<WalletsModalProps> = ({
                     aria-label="Filter transactions by type"
                   >
                     <option value="ALL">All Types</option>
+                    <option value="ENTRY_FEE">Card Registration</option>
                     <option value="DEPOSIT">Deposit</option>
                     <option value="WITHDRAWAL">Withdrawal</option>
                     <option value="WITHDRAWAL_RELEASE">Withdrawal Release</option>

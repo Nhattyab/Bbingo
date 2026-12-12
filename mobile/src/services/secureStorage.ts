@@ -6,12 +6,19 @@ const LANGUAGE_KEY = 'mybingo_language_v1';
 const PREFERENCES_KEY = 'mybingo_preferences_v1';
 const API_URL_KEY = 'mybingo_api_url_v1';
 
+export type BoardColumnsPref = 2 | 3 | 4 | null;
+export type CardSortPref = 'default' | 'registered' | 'marked';
+
 export interface MobilePreferences {
   soundEnabled: boolean;
   voiceCallerEnabled: boolean;
   vibrationEnabled: boolean;
   notificationsEnabled: boolean;
   autoCompleteEnabled: boolean;
+  themeMode: 'light' | 'dark';
+  boardColumns: BoardColumnsPref;
+  sortCards: CardSortPref;
+  hideUnregistered: boolean;
 }
 
 export const DEFAULT_MOBILE_PREFERENCES: MobilePreferences = {
@@ -20,6 +27,10 @@ export const DEFAULT_MOBILE_PREFERENCES: MobilePreferences = {
   vibrationEnabled: true,
   notificationsEnabled: true,
   autoCompleteEnabled: false,
+  themeMode: 'light',
+  boardColumns: null,
+  sortCards: 'default',
+  hideUnregistered: false,
 };
 
 async function setItem(key: string, value: string): Promise<void> {
@@ -90,12 +101,24 @@ export async function loadMobilePreferences(): Promise<MobilePreferences> {
     const raw = await getItem(PREFERENCES_KEY);
     if (!raw) return DEFAULT_MOBILE_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<MobilePreferences>;
+    const boardCols =
+      parsed.boardColumns === 2 || parsed.boardColumns === 3 || parsed.boardColumns === 4
+        ? parsed.boardColumns
+        : null;
+    const sortCards =
+      parsed.sortCards === 'registered' || parsed.sortCards === 'marked'
+        ? parsed.sortCards
+        : 'default';
     return {
       soundEnabled: parsed.soundEnabled ?? true,
       voiceCallerEnabled: parsed.voiceCallerEnabled ?? true,
       vibrationEnabled: parsed.vibrationEnabled ?? true,
       notificationsEnabled: parsed.notificationsEnabled ?? true,
       autoCompleteEnabled: parsed.autoCompleteEnabled ?? false,
+      themeMode: parsed.themeMode === 'dark' ? 'dark' : 'light',
+      boardColumns: boardCols,
+      sortCards,
+      hideUnregistered: Boolean(parsed.hideUnregistered),
     };
   } catch {
     return DEFAULT_MOBILE_PREFERENCES;

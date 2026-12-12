@@ -1,34 +1,36 @@
 import React from 'react';
 import { StyleSheet, Text, View, type ViewStyle } from 'react-native';
-import { COLORS, RADII } from '../theme/tokens';
+import { DARK_THEME, LIGHT_THEME, RADII, type ThemeMode } from '../theme/tokens';
 
 export type BadgeTone = 'primary' | 'accent' | 'secondary' | 'success' | 'warning' | 'danger' | 'neutral';
-
-const TONE_STYLES: Record<BadgeTone, { bg: string; border: string; text: string }> = {
-  primary: { bg: COLORS.blueTint, border: COLORS.blueBorder, text: COLORS.navy },
-  accent: { bg: COLORS.tealTint, border: COLORS.tealBorder, text: COLORS.tealDark },
-  secondary: { bg: COLORS.violetTint, border: COLORS.violetBorder, text: COLORS.violet },
-  success: { bg: COLORS.successTint, border: COLORS.successBorder, text: COLORS.success },
-  warning: { bg: COLORS.warningTint, border: COLORS.warningBorder, text: COLORS.warning },
-  danger: { bg: COLORS.dangerTint, border: COLORS.dangerBorder, text: COLORS.danger },
-  neutral: { bg: COLORS.surfaceAlt, border: COLORS.border, text: COLORS.textMuted },
-};
 
 export const Badge: React.FC<{
   label: string;
   tone?: BadgeTone;
+  themeMode?: ThemeMode;
   style?: ViewStyle;
-}> = ({ label, tone = 'neutral', style }) => {
-  const palette = TONE_STYLES[tone];
+}> = ({ label, tone = 'neutral', themeMode = 'light', style }) => {
+  const palette = themeMode === 'dark' ? DARK_THEME : LIGHT_THEME;
+  const toneMap: Record<BadgeTone, { bg: string; border: string; text: string }> = {
+    primary: { bg: palette.blueTint, border: palette.blueBorder, text: themeMode === 'dark' ? '#93C5FD' : palette.navy },
+    accent: { bg: palette.tealTint, border: palette.tealBorder, text: palette.tealDark },
+    secondary: { bg: palette.violetTint, border: palette.violetBorder, text: palette.violet },
+    success: { bg: palette.successTint, border: palette.successBorder, text: palette.success },
+    warning: { bg: palette.warningTint, border: palette.warningBorder, text: palette.warning },
+    danger: { bg: palette.dangerTint, border: palette.dangerBorder, text: palette.danger },
+    neutral: { bg: palette.surfaceAlt, border: palette.border, text: palette.textMuted },
+  };
+  const colors = toneMap[tone];
+
   return (
     <View
       style={[
         styles.badge,
-        { backgroundColor: palette.bg, borderColor: palette.border },
+        { backgroundColor: colors.bg, borderColor: colors.border },
         style,
       ]}
     >
-      <Text style={[styles.text, { color: palette.text }]} numberOfLines={1}>
+      <Text style={[styles.text, { color: colors.text }]} numberOfLines={1}>
         {label}
       </Text>
     </View>
@@ -39,7 +41,7 @@ const styles = StyleSheet.create({
   badge: {
     paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: RADII.sm,
+    borderRadius: RADII.full,
     borderWidth: 1,
     alignSelf: 'flex-start',
   },

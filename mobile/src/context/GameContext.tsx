@@ -16,6 +16,7 @@ import type {
 import type {
   FinancialNotification,
   NotificationListResponse,
+  Wallet as PlayerWallet,
 } from '../shared/types/wallet';
 import {
   authFetch,
@@ -59,6 +60,7 @@ interface GameContextType {
   claimWindowSeconds: number;
   completionSeconds: number;
   preferences: MobilePreferences;
+  wallet: PlayerWallet | null;
   notifications: FinancialNotification[];
   unreadNotificationsCount: number;
   latestToast: FinancialNotification | null;
@@ -71,6 +73,7 @@ interface GameContextType {
   dismissClaimFeedback: () => void;
   updatePreferences: (patch: Partial<MobilePreferences>) => void;
   refreshAll: () => Promise<void>;
+  refreshWallet: () => Promise<void>;
   reconnectRealtime: () => void;
   generateCards: (quantity: number) => Promise<{ success: boolean; error?: string; count?: number }>;
   registerCard: (cardId: string) => Promise<{ success: boolean; error?: string }>;
@@ -90,12 +93,13 @@ interface GameContextType {
 const GameContext = createContext<GameContextType | undefined>(undefined);
 
 export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, refreshUser, serverUrl } = useAuth();
+  const { user, refreshUser, updateBalanceLocally, serverUrl } = useAuth();
   const [game, setGame] = useState<GameSession | null>(null);
   const [cards, setCards] = useState<BingoCard[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [sseStatus, setSseStatus] = useState<SSEConnectionStatus>('connecting');
   const [preferences, setPreferences] = useState<MobilePreferences>(DEFAULT_MOBILE_PREFERENCES);
+  const [wallet, setWallet] = useState<PlayerWallet | null>(null);
   const [notifications, setNotifications] = useState<FinancialNotification[]>([]);
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
   const [latestToast, setLatestToast] = useState<FinancialNotification | null>(null);
@@ -204,6 +208,23 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  const refreshWallet = useCallback(async () => {
+    if (!userRef.current?.id || !getApiAuthToken()) {
+      setWallet(null);
+      return;
+    }
+    try {
+      const res = await authFetch('/api/wallet');
+      if (!res.ok) return;
+      const data = await parseApiJson<{ wallet?: PlayerWallet }>(res);
+      if (data?.wallet) {
+        setWallet(data.wallet);
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
       const gameRes = await fetchWithRetry('/api/game/current');
@@ -217,6 +238,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           authFetch('/api/game/cards'),
           refreshUser(),
           refreshNotifications(),
+          refreshWallet(),
         ]);
         if (cardsRes.ok) {
           const cardsData = await parseApiJson<BingoCard[]>(cardsRes);
@@ -237,13 +259,14 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       } else {
         setCards([]);
+        setWallet(null);
       }
     } catch {
       // Transient fetch errors will retry via SSE or user pull-to-refresh
     } finally {
       setLoading(false);
     }
-  }, [applyGameUpdate, refreshNotifications, refreshUser]);
+  }, [applyGameUpdate, refreshNotifications, refreshUser, refreshWallet]);
 
   useEffect(() => {
     void refreshAll();
@@ -416,6 +439,19 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
           }
           void refreshUser();
+          void refreshWallet();
+          return;
+        }
+        if (eventType === 'WALLET_UPDATED' && payload) {
+          if (payload.wallet) {
+            setWallet(payload.wallet as PlayerWallet);
+          }
+          if (typeof payload.availableBalance === 'number') {
+            updateBalanceLocally(payload.availableBalance);
+          } else {
+            void refreshUser();
+            void refreshWallet();
+          }
           return;
         }
         if (eventType === 'FINANCIAL_NOTIFICATION' && payload?.id) {
@@ -435,6 +471,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
             });
           }
           void refreshUser();
+          void refreshWallet();
         }
       },
     });
@@ -454,7 +491,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
       client.stop();
       sseClientRef.current = null;
     };
-  }, [applyGameUpdate, refreshAll, refreshUser, user?.id, serverUrl]);
+  }, [applyGameUpdate, refreshAll, refreshUser, refreshWallet, updateBalanceLocally, user?.id, serverUrl]);
 
   // Fallback notification poll when SSE isn't connected
   useEffect(() => {
@@ -506,7 +543,15 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
           card?: BingoCard;
           error?: string;
           registeredPlayersCount?: number;
+          balance?: number;
+          wallet?: PlayerWallet;
         }>(res);
+        if (data?.wallet) {
+          setWallet(data.wallet);
+          updateBalanceLocally(data.wallet.availableBalance);
+        } else if (typeof data?.balance === 'number' && Number.isFinite(data.balance)) {
+          updateBalanceLocally(data.balance);
+        }
         if (!res.ok) {
           return { success: false, error: data?.error || 'Registration failed.' };
         }
@@ -524,7 +569,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return { success: false, error: 'Network error registering card.' };
       }
     },
-    [user?.id]
+    [updateBalanceLocally, user?.id]
   );
 
   const registerAllCards = useCallback(async () => {
@@ -536,8 +581,12 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let lastError: string | undefined;
     for (const c of unregistered) {
       const r = await registerCard(c.id);
-      if (r.success) registered += 1;
-      else lastError = r.error;
+      if (r.success) {
+        registered += 1;
+      } else {
+        lastError = r.error;
+        break;
+      }
     }
     return { success: registered > 0, registered, error: lastError };
   }, [registerCard]);
@@ -816,6 +865,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         claimWindowSeconds,
         completionSeconds,
         preferences,
+        wallet,
         notifications,
         unreadNotificationsCount,
         latestToast,
@@ -828,6 +878,7 @@ export const GameProvider: React.FC<{ children: React.ReactNode }> = ({ children
         dismissClaimFeedback: () => setClaimFeedback(null),
         updatePreferences,
         refreshAll,
+        refreshWallet,
         reconnectRealtime: () => sseClientRef.current?.reconnectNow(),
         generateCards,
         registerCard,

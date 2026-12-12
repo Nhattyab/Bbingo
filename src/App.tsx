@@ -644,6 +644,22 @@ export default function App() {
             soundManager.playWinFanfare();
             if (currentUser && winner.userId === currentUser.id) {
               setCelebrationWinner(winner);
+              void refreshUserBalance();
+            }
+          } catch {}
+        });
+
+        sse.addEventListener('WALLET_UPDATED', (e: MessageEvent) => {
+          try {
+            const data = JSON.parse(e.data);
+            if (typeof data?.availableBalance === 'number' && Number.isFinite(data.availableBalance)) {
+              setCurrentUser((prev) =>
+                prev && (!data.userId || prev.id === data.userId)
+                  ? { ...prev, balance: data.availableBalance }
+                  : prev
+              );
+            } else {
+              void refreshUserBalance();
             }
           } catch {}
         });
@@ -988,8 +1004,8 @@ export default function App() {
   }, [persistCellMarks, redoStack]);
 
   // Register Card Handler
-  const handleRegisterCard = useCallback(async (cardId: string) => {
-    if (!game || !currentUser) return;
+  const handleRegisterCard = useCallback(async (cardId: string): Promise<boolean> => {
+    if (!game || !currentUser) return false;
     setRegisteringCardId(cardId);
     setRegistrationConflictError(null);
 
@@ -1004,15 +1020,28 @@ export default function App() {
       });
 
       const data = await res.json();
+      const serverBalance =
+        typeof data?.wallet?.availableBalance === 'number'
+          ? data.wallet.availableBalance
+          : typeof data?.balance === 'number'
+          ? data.balance
+          : undefined;
+      if (typeof serverBalance === 'number' && Number.isFinite(serverBalance)) {
+        setCurrentUser((prev) => (prev ? { ...prev, balance: serverBalance } : prev));
+      }
+
       if (res.ok && data.success) {
         setCards((prev) =>
           prev.map((c) => (c.id === cardId ? { ...c, isRegistered: true } : c))
         );
+        return true;
       } else {
         setRegistrationConflictError(data.error || 'Failed to register card.');
+        return false;
       }
     } catch {
       setRegistrationConflictError('Network failure registering card.');
+      return false;
     } finally {
       setRegisteringCardId(null);
     }
@@ -1023,7 +1052,8 @@ export default function App() {
     if (!game || !currentUser) return;
     const unregisteredCards = cards.filter((c) => !c.isRegistered && !c.isBlocked);
     for (const card of unregisteredCards) {
-      await handleRegisterCard(card.id);
+      const ok = await handleRegisterCard(card.id);
+      if (!ok) break;
     }
   }, [cards, currentUser, game, handleRegisterCard]);
 

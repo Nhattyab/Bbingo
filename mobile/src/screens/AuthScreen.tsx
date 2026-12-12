@@ -10,13 +10,18 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { KeyRound, Lock, Server, ShieldCheck, Trophy, UserPlus } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Svg, { Circle, Defs, LinearGradient, Rect, Stop } from 'react-native-svg';
+import { KeyRound, Lock, Server, ShieldCheck, UserPlus } from 'lucide-react-native';
 import { useAuth } from '../context/AuthContext';
-import { COLORS, RADII } from '../theme/tokens';
+import { BrandMark } from '../components/BrandMark';
+import { LIGHT_THEME, RADII, SHADOWS } from '../theme/tokens';
 
 type AuthMode = 'login' | 'register' | 'reset';
 
 export const AuthScreen: React.FC = () => {
+  const insets = useSafeAreaInsets();
+  const palette = LIGHT_THEME;
   const {
     login,
     register,
@@ -140,34 +145,64 @@ export const AuthScreen: React.FC = () => {
       style={styles.root}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
+      <Svg
+        width="100%"
+        height="100%"
+        preserveAspectRatio="none"
+        viewBox="0 0 360 720"
+        style={StyleSheet.absoluteFillObject}
+      >
+        <Defs>
+          <LinearGradient id="authBg" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0%" stopColor="#0F172A" />
+            <Stop offset="50%" stopColor="#172554" />
+            <Stop offset="100%" stopColor="#4C1D95" />
+          </LinearGradient>
+        </Defs>
+        <Rect x="0" y="0" width="360" height="720" fill="url(#authBg)" />
+        <Circle cx="310" cy="90" r="85" fill="rgba(20, 184, 166, 0.14)" />
+        <Circle cx="40" cy="610" r="110" fill="rgba(124, 58, 237, 0.18)" />
+      </Svg>
+
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingTop: Math.max(24, insets.top + 16),
+            paddingBottom: Math.max(24, insets.bottom + 16),
+          },
+        ]}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Brand Header */}
+        {/* 10:20 Bingo Brand Header */}
         <View style={styles.brandHeader}>
-          <View style={styles.logoCircle}>
-            <Trophy size={28} color={COLORS.teal} />
-          </View>
-          <Text style={styles.brandTitle}>MY Bingo</Text>
+          <BrandMark size={52} showWordmark={false} themeMode="dark" />
+          <Text style={styles.brandTitle}>10:20 Bingo</Text>
           <Text style={styles.brandSub}>
             Championship Mobile · Shared Live Wallet & Gameplay
           </Text>
         </View>
 
         {/* Auth Card */}
-        <View style={styles.card}>
-          {/* Mode Tabs */}
-          <View style={styles.tabRow}>
+        <View style={[styles.card, SHADOWS.floating, { backgroundColor: palette.surface }]}>
+          <View style={[styles.tabRow, { backgroundColor: palette.surfaceAlt }]}>
             <TouchableOpacity
               onPress={() => {
                 setMode('login');
                 setErrorMsg(null);
                 setSuccessMsg(null);
               }}
-              style={[styles.tabBtn, mode === 'login' && styles.tabBtnActive]}
+              style={[
+                styles.tabBtn,
+                mode === 'login' && { backgroundColor: palette.surface },
+              ]}
             >
-              <Text style={[styles.tabText, mode === 'login' && styles.tabTextActive]}>
+              <Text
+                style={[
+                  styles.tabText,
+                  { color: mode === 'login' ? palette.royal : palette.textSubtle },
+                ]}
+              >
                 Sign In
               </Text>
             </TouchableOpacity>
@@ -177,9 +212,17 @@ export const AuthScreen: React.FC = () => {
                 setErrorMsg(null);
                 setSuccessMsg(null);
               }}
-              style={[styles.tabBtn, mode === 'register' && styles.tabBtnActive]}
+              style={[
+                styles.tabBtn,
+                mode === 'register' && { backgroundColor: palette.surface },
+              ]}
             >
-              <Text style={[styles.tabText, mode === 'register' && styles.tabTextActive]}>
+              <Text
+                style={[
+                  styles.tabText,
+                  { color: mode === 'register' ? palette.royal : palette.textSubtle },
+                ]}
+              >
                 Register
               </Text>
             </TouchableOpacity>
@@ -189,66 +232,107 @@ export const AuthScreen: React.FC = () => {
                 setErrorMsg(null);
                 setSuccessMsg(null);
               }}
-              style={[styles.tabBtn, mode === 'reset' && styles.tabBtnActive]}
+              style={[
+                styles.tabBtn,
+                mode === 'reset' && { backgroundColor: palette.surface },
+              ]}
             >
-              <Text style={[styles.tabText, mode === 'reset' && styles.tabTextActive]}>
+              <Text
+                style={[
+                  styles.tabText,
+                  { color: mode === 'reset' ? palette.royal : palette.textSubtle },
+                ]}
+              >
                 Recover
               </Text>
             </TouchableOpacity>
           </View>
 
           {authNotice && (
-            <View style={styles.warningBanner}>
-              <Text style={styles.warningText}>{authNotice}</Text>
+            <View
+              style={[
+                styles.warningBanner,
+                { backgroundColor: palette.warningTint, borderColor: palette.warningBorder },
+              ]}
+            >
+              <Text style={[styles.warningText, { color: palette.warning }]}>{authNotice}</Text>
             </View>
           )}
           {errorMsg && (
-            <View style={styles.errorBanner}>
-              <Text style={styles.errorText}>{errorMsg}</Text>
+            <View
+              style={[
+                styles.errorBanner,
+                { backgroundColor: palette.dangerTint, borderColor: palette.dangerBorder },
+              ]}
+            >
+              <Text style={[styles.errorText, { color: palette.danger }]}>{errorMsg}</Text>
             </View>
           )}
           {successMsg && (
-            <View style={styles.successBanner}>
-              <Text style={styles.successText}>{successMsg}</Text>
+            <View
+              style={[
+                styles.successBanner,
+                { backgroundColor: palette.successTint, borderColor: palette.successBorder },
+              ]}
+            >
+              <Text style={[styles.successText, { color: palette.success }]}>{successMsg}</Text>
             </View>
           )}
 
           {mode === 'login' && (
             <View style={styles.formGap}>
               <View>
-                <Text style={styles.label}>Username or Email</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>Username or Email</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={username}
                   onChangeText={setUsername}
                   autoCapitalize="none"
                   autoCorrect={false}
                   placeholder="e.g. lucky_player"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
               <View>
-                <Text style={styles.label}>Password</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>Password</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={password}
                   onChangeText={setPassword}
                   secureTextEntry
                   placeholder="Enter password"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
 
               <TouchableOpacity
-                onPress={handleLogin}
+                onPress={() => void handleLogin()}
                 disabled={busy}
-                style={[styles.submitBtn, busy && styles.submitBtnDisabled]}
+                style={[
+                  styles.submitBtn,
+                  { backgroundColor: palette.royal },
+                  busy && styles.submitBtnDisabled,
+                ]}
               >
                 {busy ? (
-                  <ActivityIndicator color={COLORS.white} />
+                  <ActivityIndicator color="#FFFFFF" />
                 ) : (
                   <>
-                    <Lock size={16} color={COLORS.white} />
+                    <Lock size={16} color="#FFFFFF" />
                     <Text style={styles.submitBtnText}>Sign In to Play</Text>
                   </>
                 )}
@@ -259,61 +343,97 @@ export const AuthScreen: React.FC = () => {
           {mode === 'register' && (
             <View style={styles.formGap}>
               <View>
-                <Text style={styles.label}>Username</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>Username</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={username}
                   onChangeText={setUsername}
                   autoCapitalize="none"
                   autoCorrect={false}
                   placeholder="letters, numbers, _ . -"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
               <View>
-                <Text style={styles.label}>Email</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>Email</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={email}
                   onChangeText={setEmail}
                   autoCapitalize="none"
                   keyboardType="email-address"
                   placeholder="you@example.com"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
               <View>
-                <Text style={styles.label}>Display Name (optional)</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>
+                  Display Name (optional)
+                </Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={displayName}
                   onChangeText={setDisplayName}
                   placeholder="How you appear on Winners Board"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
               <View>
-                <Text style={styles.label}>Password (min 6 chars)</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>
+                  Password (min 6 chars)
+                </Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={password}
                   onChangeText={setPassword}
                   secureTextEntry
                   placeholder="Create a strong password"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
 
               <TouchableOpacity
-                onPress={handleRegister}
+                onPress={() => void handleRegister()}
                 disabled={busy}
-                style={[styles.submitBtn, busy && styles.submitBtnDisabled]}
+                style={[
+                  styles.submitBtn,
+                  { backgroundColor: palette.violet },
+                  busy && styles.submitBtnDisabled,
+                ]}
               >
                 {busy ? (
-                  <ActivityIndicator color={COLORS.white} />
+                  <ActivityIndicator color="#FFFFFF" />
                 ) : (
                   <>
-                    <UserPlus size={16} color={COLORS.white} />
+                    <UserPlus size={16} color="#FFFFFF" />
                     <Text style={styles.submitBtnText}>Create Player Account</Text>
                   </>
                 )}
@@ -323,64 +443,97 @@ export const AuthScreen: React.FC = () => {
 
           {mode === 'reset' && (
             <View style={styles.formGap}>
-              <Text style={styles.helperCopy}>
-                Request a password reset below, then enter the one-time reset code issued by an administrator.
+              <Text style={[styles.helperCopy, { color: palette.textMuted }]}>
+                Request a password reset below, then enter the one-time reset code issued by an
+                administrator.
               </Text>
               <View>
-                <Text style={styles.label}>Username or Email</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>Username or Email</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={resetIdentifier}
                   onChangeText={setResetIdentifier}
                   autoCapitalize="none"
                   placeholder="Username or email"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
 
               <TouchableOpacity
-                onPress={handleRequestReset}
+                onPress={() => void handleRequestReset()}
                 disabled={busy}
-                style={styles.secondaryBtn}
+                style={[
+                  styles.secondaryBtn,
+                  { backgroundColor: palette.surfaceAlt, borderColor: palette.borderStrong },
+                ]}
               >
-                <Text style={styles.secondaryBtnText}>Request Reset Code</Text>
+                <Text style={[styles.secondaryBtnText, { color: palette.royal }]}>
+                  Request Reset Code
+                </Text>
               </TouchableOpacity>
 
-              <View style={styles.divider} />
+              <View style={[styles.divider, { backgroundColor: palette.border }]} />
 
               <View>
-                <Text style={styles.label}>One-Time Reset Code</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>
+                  One-Time Reset Code
+                </Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={resetToken}
                   onChangeText={setResetToken}
                   autoCapitalize="none"
                   placeholder="Paste reset code"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
               <View>
-                <Text style={styles.label}>New Password</Text>
+                <Text style={[styles.label, { color: palette.textMuted }]}>New Password</Text>
                 <TextInput
-                  style={styles.input}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: palette.surfaceAlt,
+                      borderColor: palette.borderStrong,
+                      color: palette.text,
+                    },
+                  ]}
                   value={resetNewPassword}
                   onChangeText={setResetNewPassword}
                   secureTextEntry
                   placeholder="Min 6 characters"
-                  placeholderTextColor={COLORS.textSubtle}
+                  placeholderTextColor={palette.textSubtle}
                 />
               </View>
 
               <TouchableOpacity
-                onPress={handleConfirmReset}
+                onPress={() => void handleConfirmReset()}
                 disabled={busy}
-                style={[styles.submitBtn, busy && styles.submitBtnDisabled]}
+                style={[
+                  styles.submitBtn,
+                  { backgroundColor: palette.royal },
+                  busy && styles.submitBtnDisabled,
+                ]}
               >
                 {busy ? (
-                  <ActivityIndicator color={COLORS.white} />
+                  <ActivityIndicator color="#FFFFFF" />
                 ) : (
                   <>
-                    <KeyRound size={16} color={COLORS.white} />
+                    <KeyRound size={16} color="#FFFFFF" />
                     <Text style={styles.submitBtnText}>
                       {resetRequested ? 'Confirm New Password' : 'Reset With Code'}
                     </Text>
@@ -391,14 +544,14 @@ export const AuthScreen: React.FC = () => {
           )}
 
           <View style={styles.securityNote}>
-            <ShieldCheck size={14} color={COLORS.tealDark} />
-            <Text style={styles.securityText}>
+            <ShieldCheck size={14} color={palette.tealDark} />
+            <Text style={[styles.securityText, { color: palette.textSubtle }]}>
               Sessions are stored encrypted on device via Keychain / Keystore.
             </Text>
           </View>
         </View>
 
-        {/* Optional Server Connection Override for LAN / Emulator testing */}
+        {/* Optional Server Connection Override */}
         <TouchableOpacity
           onPress={() => {
             setServerDraft(serverUrl);
@@ -411,16 +564,23 @@ export const AuthScreen: React.FC = () => {
         </TouchableOpacity>
 
         {showServerBox && (
-          <View style={styles.serverCard}>
-            <Text style={styles.label}>Backend Server URL</Text>
+          <View style={[styles.serverCard, { backgroundColor: palette.surface }]}>
+            <Text style={[styles.label, { color: palette.textMuted }]}>Backend Server URL</Text>
             <TextInput
-              style={styles.input}
+              style={[
+                styles.input,
+                {
+                  backgroundColor: palette.surfaceAlt,
+                  borderColor: palette.borderStrong,
+                  color: palette.text,
+                },
+              ]}
               value={serverDraft}
               onChangeText={setServerDraft}
               autoCapitalize="none"
               autoCorrect={false}
               placeholder="http://10.0.2.2:3000 or https://..."
-              placeholderTextColor={COLORS.textSubtle}
+              placeholderTextColor={palette.textSubtle}
             />
             <View style={styles.serverActions}>
               <TouchableOpacity
@@ -428,11 +588,17 @@ export const AuthScreen: React.FC = () => {
                   setServerDraft('');
                   void updateServerUrl(null).then(() => setShowServerBox(false));
                 }}
-                style={styles.secondaryBtn}
+                style={[
+                  styles.secondaryBtn,
+                  { backgroundColor: palette.surfaceAlt, borderColor: palette.borderStrong },
+                ]}
               >
-                <Text style={styles.secondaryBtnText}>Use Default</Text>
+                <Text style={[styles.secondaryBtnText, { color: palette.text }]}>Use Default</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={handleSaveServerUrl} style={styles.submitBtn}>
+              <TouchableOpacity
+                onPress={() => void handleSaveServerUrl()}
+                style={[styles.submitBtn, { paddingHorizontal: 18, backgroundColor: palette.royal }]}
+              >
                 <Text style={styles.submitBtnText}>Save URL</Text>
               </TouchableOpacity>
             </View>
@@ -446,67 +612,49 @@ export const AuthScreen: React.FC = () => {
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: COLORS.navy,
+    backgroundColor: '#172554',
   },
   scrollContent: {
     flexGrow: 1,
     justifyContent: 'center',
-    padding: 20,
+    paddingHorizontal: 20,
     gap: 16,
   },
   brandHeader: {
     alignItems: 'center',
-    gap: 6,
-  },
-  logoCircle: {
-    width: 56,
-    height: 56,
-    borderRadius: 16,
-    backgroundColor: COLORS.navySoft,
-    borderWidth: 1,
-    borderColor: '#3B82F6',
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 8,
   },
   brandTitle: {
-    fontSize: 26,
+    fontSize: 28,
     fontWeight: '900',
-    color: COLORS.white,
+    color: '#FFFFFF',
+    letterSpacing: -0.4,
   },
   brandSub: {
-    fontSize: 12,
+    fontSize: 12.5,
     color: '#CBD5E1',
     textAlign: 'center',
   },
   card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.xl,
+    borderRadius: RADII.xxl,
     padding: 18,
     gap: 14,
   },
   tabRow: {
     flexDirection: 'row',
-    backgroundColor: COLORS.surfaceAlt,
-    borderRadius: RADII.md,
+    borderRadius: RADII.full,
     padding: 4,
     gap: 4,
   },
   tabBtn: {
     flex: 1,
     paddingVertical: 9,
-    borderRadius: RADII.sm,
+    borderRadius: RADII.full,
     alignItems: 'center',
-  },
-  tabBtnActive: {
-    backgroundColor: COLORS.white,
   },
   tabText: {
     fontSize: 13,
-    fontWeight: '700',
-    color: COLORS.textSubtle,
-  },
-  tabTextActive: {
-    color: COLORS.navy,
+    fontWeight: '800',
   },
   formGap: {
     gap: 12,
@@ -514,23 +662,18 @@ const styles = StyleSheet.create({
   label: {
     fontSize: 12,
     fontWeight: '700',
-    color: COLORS.textMuted,
     marginBottom: 5,
   },
   input: {
     borderWidth: 1,
-    borderColor: COLORS.borderStrong,
-    backgroundColor: COLORS.bg,
     borderRadius: RADII.md,
     paddingHorizontal: 12,
     paddingVertical: 11,
     fontSize: 14,
-    color: COLORS.text,
   },
   submitBtn: {
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.md,
-    paddingVertical: 13,
+    borderRadius: RADII.lg,
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -540,66 +683,52 @@ const styles = StyleSheet.create({
     opacity: 0.65,
   },
   submitBtnText: {
-    color: COLORS.white,
+    color: '#FFFFFF',
     fontWeight: '800',
-    fontSize: 14,
+    fontSize: 14.5,
   },
   secondaryBtn: {
-    backgroundColor: COLORS.surfaceAlt,
     borderWidth: 1,
-    borderColor: COLORS.borderStrong,
-    borderRadius: RADII.md,
+    borderRadius: RADII.lg,
     paddingVertical: 11,
     paddingHorizontal: 14,
     alignItems: 'center',
   },
   secondaryBtnText: {
-    color: COLORS.navy,
-    fontWeight: '700',
+    fontWeight: '800',
     fontSize: 13,
   },
   helperCopy: {
     fontSize: 12,
-    color: COLORS.textMuted,
     lineHeight: 17,
   },
   divider: {
     height: 1,
-    backgroundColor: COLORS.border,
   },
   errorBanner: {
-    backgroundColor: COLORS.dangerTint,
     borderWidth: 1,
-    borderColor: COLORS.dangerBorder,
     borderRadius: RADII.md,
     padding: 10,
   },
   errorText: {
-    color: COLORS.danger,
     fontSize: 12,
     fontWeight: '600',
   },
   warningBanner: {
-    backgroundColor: COLORS.warningTint,
     borderWidth: 1,
-    borderColor: COLORS.warningBorder,
     borderRadius: RADII.md,
     padding: 10,
   },
   warningText: {
-    color: COLORS.warning,
     fontSize: 12,
     fontWeight: '600',
   },
   successBanner: {
-    backgroundColor: COLORS.successTint,
     borderWidth: 1,
-    borderColor: COLORS.successBorder,
     borderRadius: RADII.md,
     padding: 10,
   },
   successText: {
-    color: COLORS.success,
     fontSize: 12,
     fontWeight: '600',
   },
@@ -612,7 +741,6 @@ const styles = StyleSheet.create({
   securityText: {
     flex: 1,
     fontSize: 11,
-    color: COLORS.textSubtle,
   },
   serverToggle: {
     flexDirection: 'row',
@@ -627,8 +755,7 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   serverCard: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
+    borderRadius: RADII.xl,
     padding: 14,
     gap: 10,
   },

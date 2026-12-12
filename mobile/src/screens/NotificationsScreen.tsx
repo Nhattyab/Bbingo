@@ -7,20 +7,31 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Bell, BellRing, CheckCheck } from 'lucide-react-native';
 import { useGame } from '../context/GameContext';
+import { useLanguage } from '../context/LanguageContext';
 import { registerDevicePushTokenWithBackend } from '../services/pushNotifications';
-import { COLORS, RADII } from '../theme/tokens';
+import { getThemePalette, RADII, SHADOWS } from '../theme/tokens';
 import { Badge, type BadgeTone } from '../components/Badge';
+import { SubScreenHeader } from '../components/SubScreenHeader';
 
 export const NotificationsScreen: React.FC = () => {
+  const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
+  const { t } = useLanguage();
   const {
     notifications,
     unreadNotificationsCount,
+    preferences,
     markNotificationRead,
     markAllNotificationsRead,
     refreshNotifications,
   } = useGame();
+
+  const themeMode = preferences.themeMode;
+  const palette = getThemePalette(themeMode);
 
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -56,188 +67,242 @@ export const NotificationsScreen: React.FC = () => {
   };
 
   return (
-    <ScrollView
-      style={styles.root}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.navy} />
-      }
-    >
-      {/* Top Action Bar */}
-      <View style={styles.toolbar}>
-        <View style={styles.filterGroup}>
-          <TouchableOpacity
-            onPress={() => setUnreadOnly(false)}
-            style={[styles.pill, !unreadOnly && styles.pillActive]}
-          >
-            <Text style={[styles.pillText, !unreadOnly && styles.pillTextActive]}>
-              All ({notifications.length})
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={() => setUnreadOnly(true)}
-            style={[styles.pill, unreadOnly && styles.pillActive]}
-          >
-            <Text style={[styles.pillText, unreadOnly && styles.pillTextActive]}>
-              Unread ({unreadNotificationsCount})
-            </Text>
-          </TouchableOpacity>
-        </View>
+    <View style={[styles.root, { backgroundColor: palette.bg }]}>
+      <SubScreenHeader
+        title={t.notifications}
+        subtitle={`${unreadNotificationsCount} unread alerts`}
+        themeMode={themeMode}
+        onBack={() => navigation.goBack()}
+      />
 
-        {unreadNotificationsCount > 0 && (
-          <TouchableOpacity
-            onPress={() => void markAllNotificationsRead()}
-            style={styles.markAllBtn}
-          >
-            <CheckCheck size={14} color={COLORS.navy} />
-            <Text style={styles.markAllText}>Mark All Read</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* Push Notifications Setup Card */}
-      <View style={styles.pushBanner}>
-        <View style={styles.pushLeft}>
-          <BellRing size={18} color={COLORS.tealDark} />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.pushTitle}>Real-Time Mobile Alerts</Text>
-            <Text style={styles.pushSub}>
-              {pushStatus ||
-                'Receive instant alerts for deposits, withdrawals, game starts, and Bingo wins.'}
-            </Text>
+      <ScrollView
+        style={styles.flexOne}
+        contentContainerStyle={[
+          styles.content,
+          { paddingBottom: Math.max(28, insets.bottom + 20) },
+        ]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void onRefresh()}
+            tintColor={palette.royal}
+          />
+        }
+      >
+        {/* Top Action Bar */}
+        <View style={styles.toolbar}>
+          <View style={styles.filterGroup}>
+            <TouchableOpacity
+              onPress={() => setUnreadOnly(false)}
+              style={[
+                styles.pill,
+                {
+                  backgroundColor: !unreadOnly ? palette.royal : palette.surface,
+                  borderColor: !unreadOnly ? palette.royal : palette.border,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.pillText,
+                  { color: !unreadOnly ? '#FFFFFF' : palette.textMuted },
+                ]}
+              >
+                All ({notifications.length})
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => setUnreadOnly(true)}
+              style={[
+                styles.pill,
+                {
+                  backgroundColor: unreadOnly ? palette.royal : palette.surface,
+                  borderColor: unreadOnly ? palette.royal : palette.border,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.pillText,
+                  { color: unreadOnly ? '#FFFFFF' : palette.textMuted },
+                ]}
+              >
+                Unread ({unreadNotificationsCount})
+              </Text>
+            </TouchableOpacity>
           </View>
-        </View>
-        <TouchableOpacity onPress={() => void handleEnablePush()} style={styles.pushBtn}>
-          <Text style={styles.pushBtnText}>Enable</Text>
-        </TouchableOpacity>
-      </View>
 
-      {visibleList.length === 0 ? (
-        <View style={styles.emptyBox}>
-          <Bell size={26} color={COLORS.textSubtle} />
-          <Text style={styles.emptyTitle}>
-            {unreadOnly ? 'No Unread Notifications' : 'No Notifications Yet'}
-          </Text>
-          <Text style={styles.emptySub}>
-            Financial updates and live Bingo events will appear here automatically.
-          </Text>
+          {unreadNotificationsCount > 0 && (
+            <TouchableOpacity
+              onPress={() => void markAllNotificationsRead()}
+              style={[
+                styles.markAllBtn,
+                { backgroundColor: palette.violetTint, borderColor: palette.violetBorder },
+              ]}
+            >
+              <CheckCheck size={14} color={palette.violet} />
+              <Text style={[styles.markAllText, { color: palette.violet }]}>Mark All Read</Text>
+            </TouchableOpacity>
+          )}
         </View>
-      ) : (
-        visibleList.map((ntf) => (
-          <TouchableOpacity
-            key={ntf.id}
-            activeOpacity={0.75}
-            onPress={() => {
-              if (!ntf.isRead) void markNotificationRead(ntf.id);
-            }}
-            style={[styles.card, !ntf.isRead && styles.cardUnread]}
-          >
-            <View style={styles.cardHeader}>
-              <Badge label={ntf.category} tone={severityTone(ntf.severity)} />
-              <Text style={styles.timeText}>
-                {new Date(ntf.createdAt).toLocaleString([], {
-                  month: 'short',
-                  day: 'numeric',
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
+
+        {/* Push Notifications Setup Card */}
+        <View
+          style={[
+            styles.pushBanner,
+            { backgroundColor: palette.tealTint, borderColor: palette.tealBorder },
+          ]}
+        >
+          <View style={styles.pushLeft}>
+            <BellRing size={18} color={palette.tealDark} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.pushTitle, { color: palette.text }]}>
+                Real-Time Mobile Alerts
+              </Text>
+              <Text style={[styles.pushSub, { color: palette.tealDark }]}>
+                {pushStatus ||
+                  'Receive instant alerts for deposits, withdrawals, game starts, and Bingo wins.'}
               </Text>
             </View>
-            <Text style={styles.title}>{ntf.title}</Text>
-            <Text style={styles.body}>{ntf.message}</Text>
-            {typeof ntf.amountETB === 'number' && (
-              <Text style={styles.amount}>{ntf.amountETB.toFixed(2)} ETB</Text>
-            )}
+          </View>
+          <TouchableOpacity
+            onPress={() => void handleEnablePush()}
+            style={[styles.pushBtn, { backgroundColor: palette.royal }]}
+          >
+            <Text style={styles.pushBtnText}>Enable</Text>
           </TouchableOpacity>
-        ))
-      )}
-    </ScrollView>
+        </View>
+
+        {visibleList.length === 0 ? (
+          <View
+            style={[
+              styles.emptyBox,
+              { backgroundColor: palette.surface, borderColor: palette.border },
+            ]}
+          >
+            <Bell size={26} color={palette.textSubtle} />
+            <Text style={[styles.emptyTitle, { color: palette.text }]}>
+              {unreadOnly ? 'No Unread Notifications' : 'No Notifications Yet'}
+            </Text>
+            <Text style={[styles.emptySub, { color: palette.textSubtle }]}>
+              Financial updates and live Bingo events will appear here automatically.
+            </Text>
+          </View>
+        ) : (
+          visibleList.map((ntf) => (
+            <TouchableOpacity
+              key={ntf.id}
+              activeOpacity={0.78}
+              onPress={() => {
+                if (!ntf.isRead) void markNotificationRead(ntf.id);
+              }}
+              style={[
+                styles.card,
+                SHADOWS.card,
+                {
+                  backgroundColor: !ntf.isRead ? palette.tealTint : palette.surface,
+                  borderColor: !ntf.isRead ? palette.teal : palette.border,
+                },
+              ]}
+            >
+              <View style={styles.cardHeader}>
+                <Badge
+                  label={ntf.category}
+                  tone={severityTone(ntf.severity)}
+                  themeMode={themeMode}
+                />
+                <Text style={[styles.timeText, { color: palette.textSubtle }]}>
+                  {new Date(ntf.createdAt).toLocaleString([], {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </Text>
+              </View>
+              <Text style={[styles.title, { color: palette.text }]}>{ntf.title}</Text>
+              <Text style={[styles.body, { color: palette.textMuted }]}>{ntf.message}</Text>
+              {typeof ntf.amountETB === 'number' && (
+                <Text style={[styles.amount, { color: palette.tealDark }]}>
+                  {ntf.amountETB.toFixed(2)} ETB
+                </Text>
+              )}
+            </TouchableOpacity>
+          ))
+        )}
+      </ScrollView>
+    </View>
   );
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: COLORS.bg },
-  content: { padding: 12, gap: 10, paddingBottom: 28 },
+  root: { flex: 1 },
+  flexOne: { flex: 1 },
+  content: { padding: 12, gap: 10 },
   toolbar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+    flexWrap: 'wrap',
   },
   filterGroup: { flexDirection: 'row', gap: 6 },
   pill: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 13,
     paddingVertical: 7,
-    borderRadius: RADII.md,
-    backgroundColor: COLORS.surface,
+    borderRadius: RADII.full,
     borderWidth: 1,
-    borderColor: COLORS.border,
   },
-  pillActive: { backgroundColor: COLORS.navy, borderColor: COLORS.navy },
-  pillText: { fontSize: 12, fontWeight: '700', color: COLORS.textMuted },
-  pillTextActive: { color: COLORS.white },
+  pillText: { fontSize: 12, fontWeight: '800' },
   markAllBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 7,
-    borderRadius: RADII.md,
-    backgroundColor: COLORS.blueTint,
+    borderRadius: RADII.full,
     borderWidth: 1,
-    borderColor: COLORS.blueBorder,
   },
-  markAllText: { fontSize: 11, fontWeight: '800', color: COLORS.navy },
+  markAllText: { fontSize: 11.5, fontWeight: '800' },
   pushBanner: {
-    backgroundColor: COLORS.tealTint,
     borderWidth: 1,
-    borderColor: COLORS.tealBorder,
-    borderRadius: RADII.lg,
-    padding: 12,
+    borderRadius: RADII.xl,
+    padding: 13,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
   },
   pushLeft: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 },
-  pushTitle: { fontSize: 13, fontWeight: '800', color: COLORS.navy },
-  pushSub: { fontSize: 11, color: COLORS.tealDark, marginTop: 2 },
+  pushTitle: { fontSize: 13.5, fontWeight: '800' },
+  pushSub: { fontSize: 11.5, marginTop: 2, lineHeight: 16 },
   pushBtn: {
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    borderRadius: RADII.full,
+    paddingHorizontal: 13,
+    paddingVertical: 8,
   },
-  pushBtnText: { color: COLORS.white, fontSize: 12, fontWeight: '800' },
+  pushBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
   emptyBox: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
+    borderRadius: RADII.xl,
     borderWidth: 1,
-    borderColor: COLORS.border,
     padding: 28,
     alignItems: 'center',
     gap: 6,
   },
-  emptyTitle: { fontSize: 15, fontWeight: '800', color: COLORS.text },
-  emptySub: { fontSize: 12, color: COLORS.textSubtle, textAlign: 'center' },
+  emptyTitle: { fontSize: 15, fontWeight: '800' },
+  emptySub: { fontSize: 12, textAlign: 'center' },
   card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.lg,
+    borderRadius: RADII.xl,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    padding: 12,
+    padding: 13,
     gap: 6,
-  },
-  cardUnread: {
-    borderColor: COLORS.teal,
-    backgroundColor: '#FAFFFE',
   },
   cardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  timeText: { fontSize: 11, color: COLORS.textSubtle },
-  title: { fontSize: 14, fontWeight: '800', color: COLORS.text },
-  body: { fontSize: 12, color: COLORS.textMuted, lineHeight: 17 },
-  amount: { fontSize: 13, fontWeight: '800', color: COLORS.tealDark },
+  timeText: { fontSize: 11 },
+  title: { fontSize: 14.5, fontWeight: '800' },
+  body: { fontSize: 12.5, lineHeight: 18 },
+  amount: { fontSize: 13.5, fontWeight: '900', fontVariant: ['tabular-nums'] },
 });

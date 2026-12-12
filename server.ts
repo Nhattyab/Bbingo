@@ -13,6 +13,7 @@ import {
   initDatabase,
   db as sqliteDb,
   minorToEtb,
+  roundMoney,
   hashPassword,
   hashPasswordAsync,
   verifyPassword,
@@ -1676,6 +1677,39 @@ setNotificationBroadcaster((notification: FinancialNotification) => {
   }
 });
 
+function emitWalletUpdatedToUser(
+  userId: string,
+  reason: string,
+  walletOverride?: {
+    id?: string;
+    userId?: string;
+    availableBalance: number;
+    reservedBalance: number;
+    currency?: string;
+  }
+) {
+  const targets = sseClientsByUser.get(userId);
+  if (!targets || targets.size === 0) return;
+  try {
+    const wallet =
+      walletOverride ?? adminWalletService.getPlayerWalletSummary(userId).wallet;
+    const payload = `event: WALLET_UPDATED\ndata: ${JSON.stringify({
+      userId,
+      reason,
+      availableBalance: wallet.availableBalance,
+      reservedBalance: wallet.reservedBalance,
+      totalBalance: roundMoney(wallet.availableBalance + wallet.reservedBalance),
+      wallet,
+      timestamp: Date.now(),
+    })}\n\n`;
+    for (const client of Array.from(targets)) {
+      if (!writeSseChunk(client, payload)) recordSseDrop(1);
+    }
+  } catch {
+    // Ignore transient SSE wallet emission error
+  }
+}
+
 // 15-second heartbeat ping to prevent connection drops across proxies / load balancers
 const sseKeepaliveTimer = setInterval(() => {
   if (sseClients.size === 0) return;
@@ -2059,10 +2093,22 @@ app.delete('/api/game/cards/:id', (req: Request, res: Response) => {
 
   const regKey = getRegKey(currentGame.id, card.id);
   const isReg = registrationsMap.has(regKey);
-  const activeStatuses = ['in_progress', 'pre_game_countdown', 'checking_winners'];
+  const activeStatuses = [
+    'in_progress',
+    'running',
+    'starting_countdown',
+    'pre_game_countdown',
+    'checking_winners',
+    'claim_review',
+  ];
   if (isReg && activeStatuses.includes(currentGame.status)) {
     return res.status(400).json({
       error: 'Cannot delete a registered card while the championship game is starting or in progress.',
+    });
+  }
+  if (isReg && (Number(currentGame.entryPrice) || 0) > 0) {
+    return res.status(400).json({
+      error: 'Cannot delete a card that is already registered for the current paid game round.',
     });
   }
 
@@ -2102,10 +2148,22 @@ app.post('/api/game/cards/delete', (req: Request, res: Response) => {
 
   const regKey = getRegKey(currentGame.id, card.id);
   const isReg = registrationsMap.has(regKey);
-  const activeStatuses = ['in_progress', 'pre_game_countdown', 'checking_winners'];
+  const activeStatuses = [
+    'in_progress',
+    'running',
+    'starting_countdown',
+    'pre_game_countdown',
+    'checking_winners',
+    'claim_review',
+  ];
   if (isReg && activeStatuses.includes(currentGame.status)) {
     return res.status(400).json({
       error: 'Cannot delete a registered card while the championship game is starting or in progress.',
+    });
+  }
+  if (isReg && (Number(currentGame.entryPrice) || 0) > 0) {
+    return res.status(400).json({
+      error: 'Cannot delete a card that is already registered for the current paid game round.',
     });
   }
 
@@ -2210,17 +2268,18 @@ app.post('/api/game/cards/generate', (req: Request, res: Response) => {
   });
 });
 
-// Register Card (Atomic, explicit action with duplicate-submission guard)
+// Register Card (Atomic, explicit action with wallet deduction & duplicate-submission guard)
 app.post('/api/game/cards/register', (req: Request, res: Response) => {
   const session = authenticateRequest(req);
   if (!session.authenticated || !session.user) {
     return res.status(session.statusCode || 401).json({ error: session.error || 'Authentication required.' });
   }
-  const { cardId, userId: requestedUserId } = req.body || {};
+  const { cardId: rawCardId, userId: requestedUserId } = req.body || {};
   if (requestedUserId && String(requestedUserId) !== session.user.id) {
     return res.status(403).json({ error: 'Unauthorized user ID spoofing rejected.' });
   }
   const userId = session.user.id;
+  const cardId = typeof rawCardId === 'string' ? rawCardId.trim() : '';
 
   if (!cardId) {
     return res.status(400).json({ error: 'Card ID is required.' });
@@ -2241,7 +2300,7 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
     });
   }
 
-  const regKey = getRegKey(currentGame.id, String(cardId));
+  const regKey = getRegKey(currentGame.id, cardId);
   if (inFlightCardRegistrations.has(regKey)) {
     return res.status(409).json({
       error: 'Registration for this card is already being processed.',
@@ -2258,10 +2317,13 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
       return res.status(403).json({ error: 'Unauthorized. You do not own this card.' });
     }
 
-    const isBlockedInCurrentGame = currentGame.blockedCards.some((b) => b.cardId === cardId);
+    const isBlockedInCurrentGame =
+      card.isBlocked || currentGame.blockedCards.some((b) => b.cardId === cardId);
     if (isBlockedInCurrentGame) {
       return res.status(403).json({ error: 'Cannot register a blocked card.' });
     }
+
+    adminWalletService.syncUserRecord(session.user);
 
     const existingReg = registrationsMap.get(regKey);
     if (existingReg) {
@@ -2272,12 +2334,59 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
           message: 'This card is already registered by another player. Please choose another card.',
         });
       }
+      const synced = syncUserBalanceFromDb(userId);
+      const walletSummary = adminWalletService.getPlayerWalletSummary(userId);
       return res.json({
         success: true,
         alreadyRegistered: true,
         message: 'This card is already registered to your account.',
         card: { ...card, isRegistered: true, isBlocked: false, gameCode: currentGame.gameCode },
+        registeredPlayersCount: currentGame.registeredPlayersCount,
+        balance: synced?.balance ?? walletSummary.wallet.availableBalance,
+        wallet: walletSummary.wallet,
       });
+    }
+
+    const userRegisteredCount = Array.from(registrationsMap.values()).filter(
+      (r) => r.gameId === currentGame.id && r.userId === userId
+    ).length;
+    if (userRegisteredCount >= currentGame.maxCardsPerPlayer) {
+      return res.status(400).json({
+        error: `Maximum ${currentGame.maxCardsPerPlayer} registered card(s) allowed per player for this game.`,
+      });
+    }
+
+    const entryPriceEtb = Math.max(0, roundMoney(Number(currentGame.entryPrice) || 0));
+    let chargeResult: ReturnType<typeof adminWalletService.chargeCardRegistrationFee> | null = null;
+
+    if (entryPriceEtb > 0) {
+      try {
+        chargeResult = adminWalletService.chargeCardRegistrationFee({
+          userId,
+          amountEtb: entryPriceEtb,
+          gameId: currentGame.id,
+          gameCode: currentGame.gameCode,
+          cardId,
+          cardNumber: card.cardNumber,
+          actor: {
+            id: userId,
+            displayName: session.user.displayName,
+            role: session.user.role,
+          },
+        });
+      } catch (err) {
+        if (err instanceof AdminWalletError) {
+          const synced = syncUserBalanceFromDb(userId);
+          const walletSummary = adminWalletService.getPlayerWalletSummary(userId);
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+            balance: synced?.balance ?? walletSummary.wallet.availableBalance,
+            wallet: walletSummary.wallet,
+          });
+        }
+        return res.status(500).json({ error: 'Unable to process card registration payment.' });
+      }
     }
 
     const newRegistration: CardRegistration = {
@@ -2296,8 +2405,15 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
     card.userId = userId;
     card.registeredAt = newRegistration.registeredAt;
 
+    const synced = syncUserBalanceFromDb(userId);
+    const walletSummary = adminWalletService.getPlayerWalletSummary(userId);
+
     updateRegisteredPlayersCount();
     saveStateToDisk();
+
+    if (chargeResult && !chargeResult.alreadyApplied) {
+      emitWalletUpdatedToUser(userId, 'CARD_REGISTERED', walletSummary.wallet);
+    }
 
     broadcastEvent('CARD_REGISTERED', {
       cardId,
@@ -2307,9 +2423,15 @@ app.post('/api/game/cards/register', (req: Request, res: Response) => {
 
     return res.json({
       success: true,
-      message: 'Card successfully registered for the active game!',
+      message:
+        entryPriceEtb > 0
+          ? `Card registered! ${entryPriceEtb.toFixed(2)} ETB deducted from your wallet.`
+          : 'Card successfully registered for the active game!',
       card: { ...card, isRegistered: true, isBlocked: false },
       registeredPlayersCount: currentGame.registeredPlayersCount,
+      entryFeeCharged: chargeResult ? chargeResult.amountETB : 0,
+      balance: synced?.balance ?? walletSummary.wallet.availableBalance,
+      wallet: walletSummary.wallet,
     });
   } finally {
     inFlightCardRegistrations.delete(regKey);
@@ -2528,7 +2650,13 @@ app.post('/api/game/setup', (req: Request, res: Response) => {
   currentGame.activeWinningRule = activeWinningRule;
   currentGame.individualPrize = individualPrizeNum;
   currentGame.totalPrizePool = totalPrizeNum;
-  if (entryPrice !== undefined) currentGame.entryPrice = parseFloat(entryPrice) || 0;
+  if (entryPrice !== undefined) {
+    const parsedEntry = Number(entryPrice);
+    if (!Number.isFinite(parsedEntry) || parsedEntry < 0) {
+      return res.status(400).json({ error: 'Entry price must be a valid non-negative number.' });
+    }
+    currentGame.entryPrice = roundMoney(parsedEntry);
+  }
   if (autoCallIntervalSeconds) {
     const sec = parseInt(autoCallIntervalSeconds, 10);
     if (sec >= 5 && sec <= 15) {
@@ -2625,7 +2753,12 @@ app.post('/api/game/registration/open', (req: Request, res: Response) => {
         currentGame.individualPrize = parsedInd;
       }
     }
-    if (entryPrice !== undefined) currentGame.entryPrice = parseFloat(entryPrice) || 0;
+    if (entryPrice !== undefined) {
+      const parsedEntry = Number(entryPrice);
+      if (Number.isFinite(parsedEntry) && parsedEntry >= 0) {
+        currentGame.entryPrice = roundMoney(parsedEntry);
+      }
+    }
     if (autoCallIntervalSeconds) currentGame.autoCallIntervalSeconds = parseInt(autoCallIntervalSeconds, 10) || 7;
   }
 
@@ -3421,7 +3554,10 @@ app.post('/api/game/reset', (req: Request, res: Response) => {
     isRuleLocked: false,
     registrationOpen: false,
     startTime: 'TBD',
-    entryPrice: entryPrice !== undefined ? parseFloat(entryPrice) || 0 : 1.0,
+    entryPrice:
+      entryPrice !== undefined && Number.isFinite(Number(entryPrice)) && Number(entryPrice) >= 0
+        ? roundMoney(Number(entryPrice))
+        : 1.0,
     individualPrize: individualPrize !== undefined ? parseFloat(individualPrize) || 0 : 0,
     totalPrizePool: totalPrizePool !== undefined ? parseFloat(totalPrizePool) || 0 : 0,
     prizes: hasConfig
@@ -4481,6 +4617,7 @@ app.post('/api/admin/claims/confirm-winner', (req: Request, res: Response) => {
         winnerUser.balance = prizeCredit.newBalance;
         winnerUser.stats.bingosWon += 1;
         adminWalletService.syncUserRecord(winnerUser);
+        emitWalletUpdatedToUser(claim.userId, 'WINNER_CONFIRMED');
       } else if (prizeCredit) {
         winnerUser.balance = prizeCredit.newBalance;
       }
@@ -4666,6 +4803,7 @@ app.post('/api/admin/claims/resolve', (req: Request, res: Response) => {
           winnerUser.balance = prizeCredit.newBalance;
           winnerUser.stats.bingosWon += 1;
           adminWalletService.syncUserRecord(winnerUser);
+          emitWalletUpdatedToUser(claim.userId, 'WINNER_CONFIRMED');
         } else if (prizeCredit) {
           winnerUser.balance = prizeCredit.newBalance;
         }
@@ -7194,6 +7332,9 @@ app.post('/api/verify-et/verify', async (req: Request, res: Response) => {
         });
         const synced = syncUserBalanceFromDb(user.id);
         saveStateToDisk();
+        if (settlement.credited && !settlement.alreadyCredited) {
+          emitWalletUpdatedToUser(user.id, 'DEPOSIT_CREDITED');
+        }
 
         if (normalized.state !== 'pending') {
           pendingVerificationMeta.delete(reservedDeposit.verify_et_request_id);
@@ -7451,6 +7592,9 @@ app.post('/api/verify-et/verify', async (req: Request, res: Response) => {
 
     const synced = syncUserBalanceFromDb(user.id);
     saveStateToDisk();
+    if (settlement.credited && !settlement.alreadyCredited) {
+      emitWalletUpdatedToUser(user.id, 'DEPOSIT_CREDITED');
+    }
 
     if (settlement.depositStatus === 'DUPLICATE') {
       return res.status(409).json({
@@ -7793,6 +7937,9 @@ app.get('/api/verify-et/status/:requestId', async (req: Request, res: Response) 
 
     const synced = dbDep ? syncUserBalanceFromDb(dbDep.player_id) : null;
     saveStateToDisk();
+    if (dbDep && settlement?.credited && !settlement.alreadyCredited) {
+      emitWalletUpdatedToUser(dbDep.player_id, 'DEPOSIT_CREDITED');
+    }
 
     if (settlement?.depositStatus === 'DUPLICATE') {
       return res.status(409).json({
@@ -7981,6 +8128,9 @@ app.post('/api/verify-et/webhook', (req: Request, res: Response) => {
 
   syncUserBalanceFromDb(dbDep.player_id);
   saveStateToDisk();
+  if (settlement.credited && !settlement.alreadyCredited) {
+    emitWalletUpdatedToUser(dbDep.player_id, 'DEPOSIT_CREDITED');
+  }
 
   return res.json({
     received: true,
@@ -8098,6 +8248,9 @@ app.post('/api/wallet/withdraw', (req: Request, res: Response) => {
     syncUserBalanceFromDb(user.id);
     const walletData = adminWalletService.getPlayerWalletSummary(user.id);
     saveStateToDisk();
+    if (!out.alreadyApplied) {
+      emitWalletUpdatedToUser(user.id, 'WITHDRAWAL_REQUESTED', walletData.wallet);
+    }
     res.status(out.alreadyApplied ? 200 : 201).json({
       success: true,
       alreadyApplied: out.alreadyApplied,
@@ -8150,6 +8303,9 @@ app.post('/api/wallet/withdrawals/:id/cancel', (req: Request, res: Response) => 
     syncUserBalanceFromDb(user.id);
     const walletData = adminWalletService.getPlayerWalletSummary(user.id);
     saveStateToDisk();
+    if (!out.alreadyApplied) {
+      emitWalletUpdatedToUser(user.id, 'WITHDRAWAL_CANCELLED', walletData.wallet);
+    }
     res.json({ success: true, alreadyApplied: Boolean(out.alreadyApplied), withdrawal: out.withdrawal, wallet: walletData.wallet });
   } catch (err) {
     if (err instanceof AdminWalletError) {
@@ -8462,6 +8618,9 @@ app.post('/api/wallet/deposit-requests', async (req: Request, res: Response) => 
       syncUserBalanceFromDb(user.id);
       saveStateToDisk();
       const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+      if (settlement.credited && !settlement.alreadyCredited) {
+        emitWalletUpdatedToUser(user.id, 'DEPOSIT_CREDITED', walletSummary.wallet);
+      }
       return res.status(settlement.depositStatus === 'PENDING' ? 202 : 201).json({
         success: true,
         credited: settlement.credited,
@@ -8650,6 +8809,9 @@ app.post('/api/wallet/deposit-requests/:id/verify', async (req: Request, res: Re
     syncUserBalanceFromDb(user.id);
     saveStateToDisk();
     const walletSummary = adminWalletService.getPlayerWalletSummary(user.id);
+    if (settlement.credited && !settlement.alreadyCredited) {
+      emitWalletUpdatedToUser(user.id, 'DEPOSIT_CREDITED', walletSummary.wallet);
+    }
     return res.json({
       success: true,
       credited: settlement.credited,
@@ -8744,6 +8906,7 @@ app.post('/api/admin/wallet/:userId/adjust', (req: Request, res: Response) => {
     });
     syncUserBalanceFromDb(req.params.userId);
     if (!result.alreadyApplied) {
+      emitWalletUpdatedToUser(req.params.userId, 'ADMIN_ADJUSTMENT');
       logAuditEvent(
         auth.caller!.id,
         auth.caller!.displayName,
@@ -8783,6 +8946,7 @@ app.post('/api/admin/wallet/:userId/deposit', (req: Request, res: Response) => {
     });
     syncUserBalanceFromDb(req.params.userId);
     if (!result.alreadyApplied) {
+      emitWalletUpdatedToUser(req.params.userId, 'ADMIN_DIRECT_DEPOSIT');
       logAuditEvent(
         auth.caller!.id,
         auth.caller!.displayName,
@@ -8821,6 +8985,7 @@ app.post('/api/admin/wallet/:userId/refund', (req: Request, res: Response) => {
     });
     syncUserBalanceFromDb(req.params.userId);
     if (!result.alreadyApplied) {
+      emitWalletUpdatedToUser(req.params.userId, 'REFUND_CREDITED');
       logAuditEvent(
         auth.caller!.id,
         auth.caller!.displayName,
@@ -8893,6 +9058,9 @@ app.post('/api/admin/wallet/deposit-requests/:id/verify', async (req: Request, r
         actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
       });
       syncUserBalanceFromDb(dep.player_id);
+      if (creditRes.credited) {
+        emitWalletUpdatedToUser(dep.player_id, 'DEPOSIT_CREDITED');
+      }
       logAuditEvent(
         auth.caller!.id,
         auth.caller!.displayName,
@@ -9022,6 +9190,9 @@ app.post('/api/admin/wallet/deposit-requests/:id/verify', async (req: Request, r
 
     if (settlement.credited) {
       syncUserBalanceFromDb(dep.player_id);
+      if (!settlement.alreadyCredited) {
+        emitWalletUpdatedToUser(dep.player_id, 'DEPOSIT_CREDITED');
+      }
     }
     logAuditEvent(
       auth.caller!.id,
@@ -9061,6 +9232,7 @@ app.post('/api/admin/wallet/deposit-requests/:id/manual-review', (req: Request, 
     });
     if (out.credited) {
       syncUserBalanceFromDb(out.playerId);
+      emitWalletUpdatedToUser(out.playerId, 'DEPOSIT_CREDITED');
     }
     logAuditEvent(
       auth.caller!.id,
@@ -9147,7 +9319,12 @@ app.post('/api/admin/wallet/deposits/reconcile', async (req: Request, res: Respo
             autoCredit: true,
             actor: { id: auth.caller!.id, displayName: auth.caller!.displayName, role: 'admin' },
           });
-          if (settlement.credited) syncUserBalanceFromDb(d.userId);
+          if (settlement.credited) {
+            syncUserBalanceFromDb(d.userId);
+            if (!settlement.alreadyCredited) {
+              emitWalletUpdatedToUser(d.userId, 'DEPOSIT_CREDITED');
+            }
+          }
           if (settlement.depositStatus === 'VERIFIED') completedCount++;
           else if (settlement.depositStatus !== 'PENDING') requiresReviewCount++;
         }
@@ -9220,6 +9397,7 @@ app.post('/api/admin/wallet/withdrawals/:id/:action', (req: Request, res: Respon
     });
     syncUserBalanceFromDb(out.withdrawal.userId);
     if (!out.alreadyApplied) {
+      emitWalletUpdatedToUser(out.withdrawal.userId, `WITHDRAWAL_${action.toUpperCase()}`);
       logAuditEvent(
         auth.caller!.id,
         auth.caller!.displayName,

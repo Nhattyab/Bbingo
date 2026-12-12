@@ -1,9 +1,22 @@
 import React from 'react';
-import { Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { Sparkles, Trophy, X } from 'lucide-react-native';
+import {
+  Modal,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { CheckCircle2, Lightbulb, Star, Trophy, X, XCircle } from 'lucide-react-native';
 import type { Winner, WinningPattern } from '../shared/types/bingo';
 import { getDisplayCardNumber } from '../shared/utils/bingoRules';
-import { BINGO_COLUMN_COLORS, COLORS, RADII } from '../theme/tokens';
+import {
+  BINGO_COLUMN_COLORS,
+  getThemePalette,
+  RADII,
+  type ThemeMode,
+} from '../theme/tokens';
 
 const COLUMNS = ['B', 'I', 'N', 'G', 'O'] as const;
 
@@ -25,85 +38,200 @@ export function getPatternDescription(pattern: WinningPattern): string {
   }
 }
 
+function isCorrectCell(pattern: WinningPattern, r: number, c: number): boolean {
+  if (r === 2 && c === 2) return true;
+  switch (pattern) {
+    case 'horizontal_line':
+      return r === 0;
+    case 'vertical_line':
+      return c === 0;
+    case 'diagonal_line':
+      return r === c;
+    case 'four_corners':
+      return (r === 0 || r === 4) && (c === 0 || c === 4);
+    case 'blackout':
+      return true;
+    default:
+      return r === 2;
+  }
+}
+
+function isWrongCell(pattern: WinningPattern, r: number, c: number): boolean {
+  if (r === 2 && c === 2) return true;
+  switch (pattern) {
+    case 'horizontal_line':
+      // Incomplete row (missing column O)
+      return r === 0 && c < 4;
+    case 'vertical_line':
+      // Incomplete column (missing bottom cell)
+      return c === 0 && r < 4;
+    case 'diagonal_line':
+      // Broken diagonal / L-shape instead of true corner-to-corner diagonal
+      return (r === 0 && c === 0) || (r === 1 && c === 1) || (r === 3 && c === 2) || (r === 4 && c === 3);
+    case 'four_corners':
+      // Only 3 corners marked
+      return (r === 0 && c === 0) || (r === 0 && c === 4) || (r === 4 && c === 0);
+    case 'blackout':
+      // Missing bottom-right square
+      return !(r === 4 && c === 4);
+    default:
+      return (r === 0 && c === 0) || (r === 1 && c === 3);
+  }
+}
+
+const PatternDiagramCard: React.FC<{
+  kind: 'correct' | 'wrong';
+  pattern: WinningPattern;
+  themeMode: ThemeMode;
+}> = ({ kind, pattern, themeMode }) => {
+  const palette = getThemePalette(themeMode);
+  const isCorrect = kind === 'correct';
+  const borderColor = isCorrect ? palette.success : palette.danger;
+  const fillColor = isCorrect ? palette.success : palette.danger;
+
+  return (
+    <View
+      style={[
+        styles.diagramCard,
+        {
+          backgroundColor: palette.surface,
+          borderColor,
+        },
+      ]}
+    >
+      {/* Colorful B-I-N-G-O column header pills */}
+      <View style={styles.bingoBar}>
+        {COLUMNS.map((col) => (
+          <View
+            key={col}
+            style={[styles.bingoBarCell, { backgroundColor: BINGO_COLUMN_COLORS[col] }]}
+          >
+            <Text style={styles.bingoBarLetter}>{col}</Text>
+          </View>
+        ))}
+      </View>
+
+      {/* 5x5 Circle Grid */}
+      <View style={styles.circleGrid}>
+        {Array.from({ length: 5 }).map((_, r) => (
+          <View key={r} style={styles.circleRow}>
+            {Array.from({ length: 5 }).map((__, c) => {
+              const isFree = r === 2 && c === 2;
+              const active = isCorrect
+                ? isCorrectCell(pattern, r, c)
+                : isWrongCell(pattern, r, c);
+
+              if (isFree) {
+                return (
+                  <View
+                    key={`${r}-${c}`}
+                    style={[
+                      styles.circleCell,
+                      {
+                        backgroundColor: palette.surfaceAlt,
+                        borderColor: palette.borderStrong,
+                      },
+                    ]}
+                  >
+                    <Star size={16} color={palette.textSubtle} fill={palette.textSubtle} />
+                  </View>
+                );
+              }
+
+              return (
+                <View
+                  key={`${r}-${c}`}
+                  style={[
+                    styles.circleCell,
+                    {
+                      backgroundColor: active ? fillColor : palette.surface,
+                      borderColor: active ? fillColor : palette.borderStrong,
+                    },
+                  ]}
+                />
+              );
+            })}
+          </View>
+        ))}
+      </View>
+
+      <View style={styles.verdictRow}>
+        {isCorrect ? (
+          <CheckCircle2 size={16} color={palette.success} />
+        ) : (
+          <XCircle size={16} color={palette.danger} />
+        )}
+        <Text style={[styles.verdictLabel, { color: borderColor }]}>
+          {isCorrect ? 'Correct' : 'Wrong'}
+        </Text>
+      </View>
+    </View>
+  );
+};
+
 export const PatternPreviewModal: React.FC<{
   visible: boolean;
   pattern: WinningPattern;
   ruleName: string;
+  themeMode?: ThemeMode;
   onClose: () => void;
-}> = ({ visible, pattern, ruleName, onClose }) => {
-  const isCellHighlighted = (r: number, c: number): boolean => {
-    if (r === 2 && c === 2) return true;
-    switch (pattern) {
-      case 'horizontal_line':
-        return r === 0;
-      case 'vertical_line':
-        return c === 0;
-      case 'diagonal_line':
-        return r === c || r + c === 4;
-      case 'four_corners':
-        return (r === 0 || r === 4) && (c === 0 || c === 4);
-      case 'blackout':
-        return true;
-      default:
-        return false;
-    }
-  };
+}> = ({ visible, pattern, ruleName, themeMode = 'light', onClose }) => {
+  const palette = getThemePalette(themeMode);
+  const insets = useSafeAreaInsets();
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <View style={styles.card}>
-          <View style={styles.header}>
-            <View style={styles.headerLeft}>
-              <Sparkles size={18} color={COLORS.violet} />
-              <View>
-                <Text style={styles.title}>Winning Pattern</Text>
-                <Text style={styles.subtitle}>{ruleName}</Text>
-              </View>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={[styles.sheetBackdrop, { backgroundColor: palette.backdrop }]}>
+        <TouchableOpacity style={styles.backdropDismiss} activeOpacity={1} onPress={onClose} />
+        <View
+          style={[
+            styles.sheetContainer,
+            {
+              backgroundColor: palette.surface,
+              paddingBottom: Math.max(18, insets.bottom + 12),
+            },
+          ]}
+        >
+          <View style={[styles.dragHandle, { backgroundColor: palette.borderStrong }]} />
+
+          {/* Header */}
+          <View style={styles.sheetHeader}>
+            <View style={[styles.iconTile, { backgroundColor: palette.royal }]}>
+              <Lightbulb size={20} color="#FFFFFF" />
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
-              <X size={18} color={COLORS.textMuted} />
-            </TouchableOpacity>
-          </View>
-
-          <View style={styles.diagramBox}>
-            <View style={styles.diagramHeader}>
-              {COLUMNS.map((col) => (
-                <Text key={col} style={styles.diagramColLabel}>
-                  {col}
-                </Text>
-              ))}
+            <View style={styles.headerTextWrap}>
+              <Text style={[styles.sheetTitle, { color: palette.text }]}>Pattern hints</Text>
+              <Text style={[styles.sheetSubtitle, { color: palette.textMuted }]}>
+                Correct (green) and wrong (red) bingo patterns for "{ruleName}".
+              </Text>
             </View>
-            {Array.from({ length: 5 }).map((_, r) => (
-              <View key={r} style={styles.diagramRow}>
-                {Array.from({ length: 5 }).map((__, c) => {
-                  const isFree = r === 2 && c === 2;
-                  const hi = isCellHighlighted(r, c);
-                  return (
-                    <View
-                      key={`${r}-${c}`}
-                      style={[
-                        styles.diagramCell,
-                        hi && styles.diagramCellHighlight,
-                        isFree && styles.diagramCellFree,
-                      ]}
-                    >
-                      <Text style={styles.diagramCellText}>
-                        {isFree ? '★' : hi ? '●' : '·'}
-                      </Text>
-                    </View>
-                  );
-                })}
-              </View>
-            ))}
           </View>
 
-          <View style={styles.descBox}>
-            <Text style={styles.descText}>{getPatternDescription(pattern)}</Text>
-          </View>
+          <ScrollView
+            showsVerticalScrollIndicator={false}
+            contentContainerStyle={styles.diagramsScroll}
+          >
+            <PatternDiagramCard kind="correct" pattern={pattern} themeMode={themeMode} />
+            <PatternDiagramCard kind="wrong" pattern={pattern} themeMode={themeMode} />
 
-          <TouchableOpacity onPress={onClose} style={styles.primaryBtn}>
-            <Text style={styles.primaryBtnText}>Got It</Text>
+            <View
+              style={[
+                styles.descBox,
+                { backgroundColor: palette.violetTint, borderColor: palette.violetBorder },
+              ]}
+            >
+              <Text style={[styles.descText, { color: palette.text }]}>
+                {getPatternDescription(pattern)}
+              </Text>
+            </View>
+          </ScrollView>
+
+          <TouchableOpacity
+            onPress={onClose}
+            activeOpacity={0.85}
+            style={[styles.closeFullBtn, { backgroundColor: palette.royal }]}
+          >
+            <Text style={styles.closeFullBtnText}>Close</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -113,8 +241,11 @@ export const PatternPreviewModal: React.FC<{
 
 export const WinnerInspectModal: React.FC<{
   winner: Winner | null;
+  themeMode?: ThemeMode;
   onClose: () => void;
-}> = ({ winner, onClose }) => {
+}> = ({ winner, themeMode = 'light', onClose }) => {
+  const palette = getThemePalette(themeMode);
+  const insets = useSafeAreaInsets();
   if (!winner) return null;
   const winCoordSet = new Set(
     (winner.winningCoordinates || []).map(([r, c]) => `${r}-${c}`)
@@ -122,23 +253,39 @@ export const WinnerInspectModal: React.FC<{
   const calledSet = new Set(winner.calledNumbersAtWin || []);
 
   return (
-    <Modal visible={Boolean(winner)} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <View style={styles.card}>
-          <View style={styles.header}>
+    <Modal visible={Boolean(winner)} transparent animationType="slide" onRequestClose={onClose}>
+      <View style={[styles.sheetBackdrop, { backgroundColor: palette.backdrop }]}>
+        <TouchableOpacity style={styles.backdropDismiss} activeOpacity={1} onPress={onClose} />
+        <View
+          style={[
+            styles.sheetContainer,
+            {
+              backgroundColor: palette.surface,
+              paddingBottom: Math.max(18, insets.bottom + 12),
+            },
+          ]}
+        >
+          <View style={[styles.dragHandle, { backgroundColor: palette.borderStrong }]} />
+
+          <View style={styles.winnerHeader}>
             <View style={styles.headerLeft}>
-              <Trophy size={18} color={COLORS.tealDark} />
-              <View>
-                <Text style={styles.title}>
+              <View style={[styles.iconTileSmall, { backgroundColor: palette.tealTint }]}>
+                <Trophy size={18} color={palette.tealDark} />
+              </View>
+              <View style={{ flexShrink: 1 }}>
+                <Text style={[styles.sheetTitle, { color: palette.text }]} numberOfLines={1}>
                   {winner.displayName} · #{getDisplayCardNumber(winner.cardId)}
                 </Text>
-                <Text style={styles.subtitle}>
+                <Text style={[styles.sheetSubtitle, { color: palette.tealDark }]}>
                   {winner.winningPattern} · +{winner.prizeAmount.toFixed(2)} ETB
                 </Text>
               </View>
             </View>
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
-              <X size={18} color={COLORS.textMuted} />
+            <TouchableOpacity
+              onPress={onClose}
+              style={[styles.roundCloseBtn, { backgroundColor: palette.surfaceAlt }]}
+            >
+              <X size={18} color={palette.textMuted} />
             </TouchableOpacity>
           </View>
 
@@ -168,19 +315,38 @@ export const WinnerInspectModal: React.FC<{
                         key={`${r}-${c}`}
                         style={[
                           styles.winCell,
-                          isCalled && styles.winCellCalled,
-                          isWinCell && styles.winCellHighlight,
-                          isFree && styles.winCellFree,
+                          {
+                            backgroundColor: isFree
+                              ? palette.royal
+                              : isWinCell
+                              ? palette.violet
+                              : isCalled
+                              ? palette.tealTint
+                              : palette.surfaceAlt,
+                            borderColor: isFree
+                              ? palette.royal
+                              : isWinCell
+                              ? palette.violetDark
+                              : isCalled
+                              ? palette.teal
+                              : palette.border,
+                          },
                         ]}
                       >
-                        <Text
-                          style={[
-                            styles.winCellText,
-                            (isWinCell || isFree) && { color: COLORS.white },
-                          ]}
-                        >
-                          {isFree ? 'FREE' : String(val)}
-                        </Text>
+                        {isFree ? (
+                          <Star size={14} color="#FFFFFF" fill="#FFFFFF" />
+                        ) : (
+                          <Text
+                            style={[
+                              styles.winCellText,
+                              {
+                                color: isWinCell ? '#FFFFFF' : palette.text,
+                              },
+                            ]}
+                          >
+                            {String(val)}
+                          </Text>
+                        )}
                       </View>
                     );
                   })}
@@ -188,15 +354,24 @@ export const WinnerInspectModal: React.FC<{
               ))}
             </View>
           ) : (
-            <View style={styles.descBox}>
-              <Text style={styles.descText}>
+            <View
+              style={[
+                styles.descBox,
+                { backgroundColor: palette.blueTint, borderColor: palette.blueBorder },
+              ]}
+            >
+              <Text style={[styles.descText, { color: palette.text }]}>
                 Card matrix snapshot verified on server for Card #{getDisplayCardNumber(winner.cardId)}.
               </Text>
             </View>
           )}
 
-          <TouchableOpacity onPress={onClose} style={styles.primaryBtn}>
-            <Text style={styles.primaryBtnText}>Close</Text>
+          <TouchableOpacity
+            onPress={onClose}
+            activeOpacity={0.85}
+            style={[styles.closeFullBtn, { backgroundColor: palette.navy }]}
+          >
+            <Text style={styles.closeFullBtnText}>Close</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -205,152 +380,182 @@ export const WinnerInspectModal: React.FC<{
 };
 
 const styles = StyleSheet.create({
-  backdrop: {
+  sheetBackdrop: {
     flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
-    justifyContent: 'center',
-    padding: 20,
+    justifyContent: 'flex-end',
   },
-  card: {
-    backgroundColor: COLORS.surface,
-    borderRadius: RADII.xl,
-    padding: 18,
+  backdropDismiss: {
+    flex: 1,
+  },
+  sheetContainer: {
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    paddingHorizontal: 18,
+    paddingTop: 10,
+    maxHeight: '88%',
     gap: 14,
   },
-  header: {
+  dragHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: 'center',
+    marginBottom: 4,
+  },
+  sheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  iconTile: {
+    width: 44,
+    height: 44,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconTileSmall: {
+    width: 38,
+    height: 38,
+    borderRadius: RADII.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTextWrap: {
+    flex: 1,
+    gap: 2,
+  },
+  sheetTitle: {
+    fontSize: 18,
+    fontWeight: '900',
+  },
+  sheetSubtitle: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
+  diagramsScroll: {
+    gap: 12,
+    paddingBottom: 4,
+  },
+  diagramCard: {
+    borderRadius: RADII.xl,
+    borderWidth: 1.5,
+    padding: 14,
+    gap: 10,
+  },
+  bingoBar: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  bingoBarCell: {
+    flex: 1,
+    borderRadius: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+  },
+  bingoBarLetter: {
+    color: '#FFFFFF',
+    fontWeight: '900',
+    fontSize: 14,
+  },
+  circleGrid: {
+    gap: 8,
+  },
+  circleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  circleCell: {
+    flex: 1,
+    aspectRatio: 1,
+    maxHeight: 46,
+    borderRadius: RADII.full,
+    borderWidth: 1.5,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  verdictRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingTop: 2,
+  },
+  verdictLabel: {
+    fontSize: 14,
+    fontWeight: '900',
+  },
+  descBox: {
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    padding: 12,
+  },
+  descText: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    fontWeight: '600',
+  },
+  closeFullBtn: {
+    minHeight: 48,
+    borderRadius: RADII.lg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeFullBtnText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  winnerHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
   },
   headerLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    flexShrink: 1,
+    flex: 1,
   },
-  title: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: COLORS.text,
-  },
-  subtitle: {
-    fontSize: 12,
-    color: COLORS.textSubtle,
-    fontWeight: '600',
-  },
-  closeBtn: {
-    padding: 6,
-    borderRadius: RADII.full,
-    backgroundColor: COLORS.surfaceAlt,
-  },
-  diagramBox: {
-    alignSelf: 'center',
-    backgroundColor: COLORS.navy,
-    borderRadius: RADII.lg,
-    padding: 12,
-    gap: 6,
-  },
-  diagramHeader: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  diagramColLabel: {
-    width: 32,
-    textAlign: 'center',
-    color: '#93C5FD',
-    fontWeight: '800',
-    fontSize: 11,
-  },
-  diagramRow: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  diagramCell: {
-    width: 32,
-    height: 32,
-    borderRadius: 6,
-    backgroundColor: 'rgba(30, 58, 138, 0.7)',
+  roundCloseBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  diagramCellHighlight: {
-    backgroundColor: COLORS.violet,
-  },
-  diagramCellFree: {
-    backgroundColor: COLORS.teal,
-  },
-  diagramCellText: {
-    color: COLORS.white,
-    fontWeight: '800',
-    fontSize: 12,
-  },
-  descBox: {
-    backgroundColor: COLORS.blueTint,
-    borderWidth: 1,
-    borderColor: COLORS.blueBorder,
-    borderRadius: RADII.md,
-    padding: 12,
-  },
-  descText: {
-    color: COLORS.navy,
-    fontSize: 12,
-    lineHeight: 18,
-    fontWeight: '500',
-  },
-  primaryBtn: {
-    backgroundColor: COLORS.navy,
-    paddingVertical: 12,
-    borderRadius: RADII.md,
-    alignItems: 'center',
-  },
-  primaryBtnText: {
-    color: COLORS.white,
-    fontWeight: '800',
-    fontSize: 14,
-  },
   matrixWrap: {
-    gap: 5,
+    gap: 6,
   },
   matrixRow: {
     flexDirection: 'row',
-    gap: 5,
+    gap: 6,
   },
   winHeaderCell: {
     flex: 1,
-    paddingVertical: 5,
-    borderRadius: 6,
+    paddingVertical: 6,
+    borderRadius: RADII.full,
     alignItems: 'center',
   },
   winHeaderText: {
-    color: COLORS.white,
-    fontWeight: '800',
-    fontSize: 12,
+    color: '#FFFFFF',
+    fontWeight: '900',
+    fontSize: 13,
   },
   winCell: {
     flex: 1,
-    height: 38,
-    borderRadius: 8,
+    height: 40,
+    borderRadius: RADII.md,
     borderWidth: 1,
-    borderColor: COLORS.border,
-    backgroundColor: COLORS.bg,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  winCellCalled: {
-    backgroundColor: COLORS.blueTint,
-    borderColor: COLORS.blueBorder,
-  },
-  winCellHighlight: {
-    backgroundColor: COLORS.violet,
-    borderColor: COLORS.violet,
-  },
-  winCellFree: {
-    backgroundColor: COLORS.teal,
-    borderColor: COLORS.tealDark,
-  },
   winCellText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: COLORS.text,
+    fontSize: 13,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
   },
 });

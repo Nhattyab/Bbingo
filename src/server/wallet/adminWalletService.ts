@@ -2993,6 +2993,155 @@ export class AdminWalletService {
   }
 
   /**
+   * Atomically deducts a Bingo card registration entry fee from the player's available wallet balance.
+   * Rejects insufficient balance or restricted accounts without modifying any balance or ledger state.
+   * Uses deterministic idempotency key `entry_fee:${gameId}:${cardId}` to prevent duplicate deductions.
+   */
+  chargeCardRegistrationFee(params: {
+    userId: string;
+    amountEtb: number;
+    gameId: string;
+    gameCode: string;
+    cardId: string;
+    cardNumber?: string | number;
+    actor?: WalletActor;
+  }) {
+    const amountEtb = roundMoney(params.amountEtb);
+    const amountMinor = etbToMinor(amountEtb);
+    if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
+      throw new AdminWalletError('Card entry price must be greater than 0 ETB.', 400, 'INVALID_ENTRY_FEE');
+    }
+
+    const idempotencyKey = `entry_fee:${params.gameId}:${params.cardId}`;
+    const cardLabel = params.cardNumber ? `#${params.cardNumber}` : `#${params.cardId}`;
+
+    const txResult = this.db
+      .transaction(() => {
+        const existing = this.db
+          .prepare('SELECT * FROM wallet_ledger WHERE idempotency_key = ? LIMIT 1')
+          .get(idempotencyKey) as any;
+        if (existing) {
+          const currentUser = this.db
+            .prepare('SELECT balance_minor, COALESCE(reserved_balance_minor, 0) AS reserved_balance_minor FROM users WHERE id = ?')
+            .get(params.userId) as { balance_minor: number; reserved_balance_minor: number } | undefined;
+          return {
+            alreadyApplied: true,
+            amountETB: minorToEtb(existing.amount_minor),
+            previousBalance: minorToEtb(existing.balance_before_minor),
+            newBalance: minorToEtb(currentUser?.balance_minor ?? existing.balance_after_minor),
+            reservedBalance: minorToEtb(currentUser?.reserved_balance_minor ?? existing.new_reserved_minor ?? 0),
+            ledgerEntry: this.mapLedgerRow(existing),
+          };
+        }
+
+        const user = this.db.prepare('SELECT * FROM users WHERE id = ?').get(params.userId) as DbUserRow | undefined;
+        if (!user) {
+          throw new AdminWalletError(`Player '${params.userId}' not found.`, 404, 'USER_NOT_FOUND');
+        }
+        if (user.account_status === 'frozen' || user.account_status === 'suspended') {
+          throw new AdminWalletError(
+            `Your account is currently ${user.account_status}. Card registration payments are disabled.`,
+            403,
+            'ACCOUNT_RESTRICTED'
+          );
+        }
+
+        const prevAvail = Number(user.balance_minor ?? 0);
+        const resMinor = Number(user.reserved_balance_minor ?? 0);
+        if (prevAvail < amountMinor) {
+          throw new AdminWalletError(
+            `Insufficient wallet balance. Available: ${minorToEtb(prevAvail).toFixed(2)} ETB, required entry fee: ${amountEtb.toFixed(2)} ETB.`,
+            400,
+            'INSUFFICIENT_BALANCE'
+          );
+        }
+
+        const now = Date.now();
+        const newAvail = prevAvail - amountMinor;
+        const ledgerId = `led-${crypto.randomUUID()}`;
+        const desc = `Card registration (${params.gameCode} · Card ${cardLabel})`;
+
+        this.db
+          .prepare(
+            `INSERT INTO wallet_ledger (
+              id, user_id, entry_type, direction, amount_minor, currency,
+              balance_before_minor, balance_after_minor, previous_reserved_minor, new_reserved_minor,
+              reference_type, reference_id, external_reference, status, idempotency_key,
+              actor_id, description, metadata_json, created_at
+            ) VALUES (?, ?, 'entry_fee', 'debit', ?, 'ETB', ?, ?, ?, ?, 'game_registration', ?, NULL, 'COMPLETED', ?, ?, ?, ?, ?)`
+          )
+          .run(
+            ledgerId,
+            user.id,
+            amountMinor,
+            prevAvail,
+            newAvail,
+            resMinor,
+            resMinor,
+            params.cardId,
+            idempotencyKey,
+            params.actor?.id || user.id,
+            desc,
+            JSON.stringify({
+              gameId: params.gameId,
+              gameCode: params.gameCode,
+              cardId: params.cardId,
+              cardNumber: params.cardNumber ?? null,
+              entryPriceETB: amountEtb,
+            }),
+            now
+          );
+
+        this.db
+          .prepare('UPDATE users SET balance_minor = ?, balance = ?, updated_at = ? WHERE id = ?')
+          .run(newAvail, minorToEtb(newAvail), now, user.id);
+
+        const row = this.db
+          .prepare(
+            `SELECT wl.*, u.username, u.display_name AS user_display_name, a.display_name AS actor_name, a.role AS actor_role
+             FROM wallet_ledger wl
+             LEFT JOIN users u ON u.id = wl.user_id
+             LEFT JOIN users a ON a.id = wl.actor_id
+             WHERE wl.id = ?`
+          )
+          .get(ledgerId);
+
+        return {
+          alreadyApplied: false,
+          amountETB: amountEtb,
+          previousBalance: minorToEtb(prevAvail),
+          newBalance: minorToEtb(newAvail),
+          reservedBalance: minorToEtb(resMinor),
+          ledgerEntry: this.mapLedgerRow(row),
+        };
+      })
+      .immediate();
+
+    if (!txResult.alreadyApplied) {
+      recordPaymentAuditEvent({
+        actorId: params.actor?.id || params.userId,
+        actorName: params.actor?.displayName || undefined,
+        actorRole: params.actor?.role === 'admin' ? 'admin' : 'player',
+        eventType: 'CARD_REGISTRATION_FEE_DEBITED',
+        details: `Deducted ${txResult.amountETB.toFixed(2)} ETB card entry fee for game ${params.gameCode} (Card ${cardLabel}): ${txResult.previousBalance.toFixed(2)} -> ${txResult.newBalance.toFixed(2)} ETB.`,
+        metadata: {
+          userId: params.userId,
+          gameId: params.gameId,
+          gameCode: params.gameCode,
+          cardId: params.cardId,
+          amountETB: txResult.amountETB,
+          previousBalance: txResult.previousBalance,
+          newBalance: txResult.newBalance,
+          ledgerId: txResult.ledgerEntry.id,
+        },
+        severity: 'info',
+      });
+    }
+
+    return txResult;
+  }
+
+  /**
    * Player withdrawal request: validates available balance & limits, atomically moves funds from available to reserved.
    */
   createWithdrawalRequest(params: {
@@ -4129,6 +4278,8 @@ export class AdminWalletService {
         where.push("wl.entry_type IN ('ADMIN_ADJUSTMENT', 'admin_credit', 'admin_debit')");
       } else if (t === 'OPENING_BALANCE') {
         where.push("wl.entry_type IN ('OPENING_BALANCE', 'opening_balance')");
+      } else if (t === 'ENTRY_FEE') {
+        where.push("wl.entry_type IN ('ENTRY_FEE', 'entry_fee')");
       } else {
         where.push('wl.entry_type = ?');
         params.push(t);
